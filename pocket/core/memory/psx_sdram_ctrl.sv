@@ -71,7 +71,7 @@ module psx_sdram_ctrl #(
     output reg          ch1_ready = 0,
     output reg  [3:0]   cache_wr = 0,
     output reg  [31:0]  cache_data = 0,
-    output reg  [7:0]   cache_addr = 0,
+    output reg  [9:0]   cache_addr = 0,      // instruction-cache line (address bits 13:4: 16 KB cache; a 4 KB cache uses bits 7:0)
     output reg          dma_wr = 0,
     output reg          dma_reqprocessed = 0,
     output reg  [31:0]  dma_data = 0,
@@ -223,12 +223,12 @@ module psx_sdram_ctrl #(
     reg        q_v = 0;
     reg [2:0]  q_kind = 0;
     reg [1:0]  q_index = 0, q_first = 0, q_cnt = 0;
-    reg [7:0]  q_line = 0;
+    reg [9:0]  q_line = 0;
     reg [4:0]  rd_v = 0;
     reg [2:0]  rd_kind [0:4];
     reg [1:0]  rd_index [0:4];
     reg [1:0]  rd_first [0:4];
-    reg [7:0]  rd_line [0:4];
+    reg [9:0]  rd_line [0:4];
     reg [1:0]  rd_cnt [0:4];
     reg [15:0] low_half = 0;
     integer i;
@@ -371,10 +371,10 @@ module psx_sdram_ctrl #(
                         cmd <= C_READ; a <= column(addr, {step[3:1] - 3'd1, 1'b0}, step == 8); ba <= bank;
                         if (CAS_LATENCY == 3) begin
                             q_v <= 1; q_kind <= kind; q_index <= step[3:1] - 3'd1;
-                            q_first <= addr[3:2]; q_line <= addr[11:4]; q_cnt <= cnt;
+                            q_first <= addr[3:2]; q_line <= addr[13:4]; q_cnt <= cnt;
                         end else begin
                             rd_v[0] <= 1; rd_kind[0] <= kind; rd_index[0] <= step[3:1] - 3'd1;
-                            rd_first[0] <= addr[3:2]; rd_line[0] <= addr[11:4]; rd_cnt[0] <= cnt;
+                            rd_first[0] <= addr[3:2]; rd_line[0] <= addr[13:4]; rd_cnt[0] <= cnt;
                         end
                     end
                     OP_WRITE1: if (step == 2) begin

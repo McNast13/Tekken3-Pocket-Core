@@ -32,7 +32,7 @@ module s11_ram #(
     output wire         ch1_ready,
     output wire [3:0]   cache_wr,
     output wire [31:0]  cache_data,
-    output wire [7:0]   cache_addr,
+    output wire [9:0]   cache_addr,
     output wire         dma_wr,
     output wire         dma_reqprocessed,
     output wire [31:0]  dma_data,

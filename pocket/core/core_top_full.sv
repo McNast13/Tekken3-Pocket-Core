@@ -397,6 +397,7 @@ module core_top (
     always @(posedge clk_74a) if (bridge_rd) ee_shadow_q <= ee_shadow[bridge_addr[11:2]];   // held until the next read
 
     // ---- Core settings (interact.json): DIP1 Test, DIP2 Freeze, held Service button, CPU turbo ----
+    reg       fps74 = 1'b0;                              // FPS counter overlay, off by default
     reg [5:0] settings74 = 6'b100000;                    // [3] = diagnostic screen (off; diagnostic builds force it with S11_FORCE_DIAG); [5:4] = CPU turbo 2 (mem + compute + cache), interact.json's default
     // With bridge_endian_little = 1 the host's setting values arrive byte-swapped (1 -> 32'h01000000), so take the value
     // from every byte lane, as the PlayStation core does (values are below 256)
@@ -407,11 +408,14 @@ module core_top (
         if (bridge_addr == 32'h50000008) settings74[2] <= set_val[0];
         if (bridge_addr == 32'h5000000C) settings74[3] <= set_val[0];
         if (bridge_addr == 32'h50000010) settings74[5:4] <= set_val[1:0];   // CPU turbo -> status[80:79] (0 off, 1 mem, 3 mem + compute, 2 + data cache)
+        if (bridge_addr == 32'h50000014) fps74 <= set_val[0];               // FPS counter (interact.json id 6)
     end
     wire [5:0] settings;
     synch_3 #(.WIDTH(6)) s_set (settings74, settings, clk1x);
     wire diag_vid;
     synch_3 #(.WIDTH(1)) s_diag (settings74[3], diag_vid, clk_vid);
+    wire fps_vid;
+    synch_3 #(.WIDTH(1)) s_fps (fps74, fps_vid, clk_vid);
     wire [19:0] joy_svc = {6'b0, settings[2], 13'b0};     // joy[13] = Service
 
     // ---- the core ----
@@ -561,6 +565,11 @@ module core_top (
     s11_diag diag (.clk(clk_vid), .bus(diag_bus), .extra({pc_smp_a, emu_dbg2[255:224], emu_dbg2[191:160], emu_dbg2[223:192], emu_dbg2[159:128], emu_dbg2[127:96]}), .ce(dg_ce), .hsync(dg_hs), .vsync(dg_vs), .hblank(dg_hbl), .vblank(dg_vbl), .rgb(dg_rgb));
 `endif
 
+    // ---- FPS counter over the game picture (menu setting): game frames per 60 video frames, from the live MIPS PC ----
+    wire [23:0] fps_rgb;
+    t3_fps_overlay fps_ov (.clk1x(clk1x), .pc(emu_dbg[127:96]), .clk_vid(clk_vid), .enable(fps_vid),
+        .ce(vid_ce), .hs(vid_hs), .vs(vid_vs), .hbl(vid_hbl), .vbl(vid_vbl), .rgb_in({vid_r, vid_g, vid_b}), .rgb_out(fps_rgb));
+
     // ---- video: raw PSX video (or the diagnostic screen) -> APF scaler protocol (as in the PS Pocket core) ----
     wire apf_hs, apf_vs, apf_de, apf_skip;
     wire [23:0] apf_rgb;
@@ -570,7 +579,7 @@ module core_top (
         .hsync(diag_sel ? dg_hs : vid_hs), .vsync(diag_sel ? dg_vs : vid_vs),
         .hblank(diag_sel ? dg_hbl : vid_hbl), .vblank(diag_sel ? dg_vbl : vid_vbl), .interlace(diag_sel ? 1'b0 : vid_ilace),
         .blank(diag_sel ? 1'b0 : core_reset), .weave(1'b0), .field_swap(1'b0), .video_test(2'b00),
-        .rgb_in(diag_sel ? dg_rgb : {vid_r, vid_g, vid_b}),
+        .rgb_in(diag_sel ? dg_rgb : fps_rgb),
         .hs(apf_hs), .vs(apf_vs), .de(apf_de), .skip(apf_skip), .rgb(apf_rgb)
     );
     // The APF's DDIO output registers capture rgb/de/hs/vs/skip on the rising edge of video_rgb_clock. Launching from that same edge is a

@@ -26,7 +26,7 @@ module tb_s11_ram;
 
     reg [26:0] ch1_addr = 0; reg ch1_req = 0; reg ch1_cache = 0;
     reg [26:0] ch2_addr = 0; reg [31:0] ch2_din = 0; reg ch2_req = 0; reg [3:0] ch2_be = 0; wire ch2_ready;
-    wire [3:0] cache_wr; wire [31:0] cache_data; wire [7:0] cache_addr;
+    wire [3:0] cache_wr; wire [31:0] cache_data; wire [9:0] cache_addr;
     wire [31:0] ch1_dout32; wire ch1_ready;
     wire [15:0] dq; wire [12:0] a; wire [1:0] ba, dqm; wire we_n, ras_n, cas_n, cke, chip_clk;
     wire ld_active = ld_busy;
@@ -71,7 +71,7 @@ module tb_s11_ram;
 
     reg [31:0] got;
     // icache fill capture on clk3x (cpu.vhd writes the icache dpram with clk3x)
-    reg [31:0] cg [0:3]; reg [7:0] cga [0:3]; reg [3:0] cgot = 0; reg clr_cg = 0;
+    reg [31:0] cg [0:3]; reg [9:0] cga [0:3]; reg [3:0] cgot = 0; reg clr_cg = 0;
     integer cb;
     always @(posedge clk3) begin
         if (clr_cg) cgot = 0;
@@ -114,8 +114,8 @@ module tb_s11_ram;
                     while (k2 < 200 && !cgot[w % 4]) begin @(posedge clk1); k2 = k2 + 1; end
                     repeat (12) @(posedge clk1);
                     ch1_cache <= 0;
-                    if (!cgot[w % 4] || cg[w % 4] !== shadow[w] || cga[w % 4] !== ((w >> 2) & 255)) begin
-                        p2err = p2err + 1; if (p2err < 10) $display("P2 CACHE MISMATCH w %0d got %h line %0d (valid %b) want %h line %0d", w, cg[w % 4], cga[w % 4], cgot[w % 4], shadow[w], (w >> 2) & 255);
+                    if (!cgot[w % 4] || cg[w % 4] !== shadow[w] || cga[w % 4] !== ((w >> 2) & 1023)) begin
+                        p2err = p2err + 1; if (p2err < 10) $display("P2 CACHE MISMATCH w %0d got %h line %0d (valid %b) want %h line %0d", w, cg[w % 4], cga[w % 4], cgot[w % 4], shadow[w], (w >> 2) & 1023);
                     end
                     for (b = (w % 4) + 1; b < 4; b = b + 1) if (known[(w & ~3) + b] && cgot[b] && cg[b] !== shadow[(w & ~3) + b]) begin
                         p2err = p2err + 1; if (p2err < 10) $display("P2 CACHE 2nd-word MISMATCH w %0d word %0d got %h want %h", w, b, cg[b], shadow[(w & ~3) + b]);

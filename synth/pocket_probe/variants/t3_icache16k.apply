@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""16 KB instruction cache for the main MIPS (Tekken 3 speed work, 2026-11-27; not a release change until tested on the
+Pocket and agreed).
+Why: in fights the instruction-cache line fills are the largest CPU stall left (t3fetch2, 2026-11-16: ~14% of busy clocks,
+~11,900 fills per game frame with the 4 KB cache). tests/icache (MAME fight traces into a cache model): 16 KB with 16-byte
+lines needs ~47% fewer fills.
+What changes (cpu.vhd, plus the line address through psx_top / psx_mister / SYSTEM11.sv; pocket/core's SDRAM controller
+already sends address bits 13:4):
+  - data: 4 x dpram 1024 x 32 (was 256 x 32), line index FetchAddr(13:4); still filled on clk3x, read on clk1x.
+  - tags: 4 banks of 256 x 20 bits in MLABs (read without a clock, compared in the same clock as today), the bank chosen by
+    address bits 13:12. A cache-isolated store (the game's / BIOS's FlushCache, written for a 4 KB cache: it clears the
+    256 lines of 0x000-0xFFF) and the savestate reset clear that line in ALL FOUR banks, so a 4 KB flush still empties
+    the whole 16 KB cache.
+  - tag format {valid[3:0], A31, A28..A14} (was {valid, A31..A12}): bits 13:12 are the bank, and cached fetches always have
+    A30 = A29 = 0 (cpu.vhd caches only KUSEG / KSEG0: A31..A29 = 000 or 100), so nothing aliases. 20 bits = one MLAB
+    column (32 x 20) per 32 lines.
+Usage: in S11_PROBES (after pocket_emu.apply); needs pocket/core with the 10-bit cache_addr (psx_sdram_ctrl.sv).
+"""
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+
+
+def patch(path, subs):
+    t = path.read_text()
+    for old, new, regex in subs:
+        if regex:
+            t, n = re.subn(old, new, t, flags=re.M)
+        else:
+            n = t.count(old)
+            t = t.replace(old, new)
+        assert n == 1, f"{path.name}: expected 1 match, found {n}: {old[:80]!r}"
+    path.write_text(t)
+
+
+# line address port, 8 -> 10 bits, through the hierarchy
+patch(root / "SYSTEM11.sv", [(r"^wire \[ 7:0\]  cache_addr;", "wire [ 9:0]  cache_addr;   // t3_icache16k.apply", True)])
+for name in ("psx_mister.vhd", "psx_top.vhd", "cpu.vhd"):
+    patch(root / "rtl" / name, [(r"^(\s+cache_addr\s+: in  std_logic_vector\()7( downto 0\);)", r"\g<1>9\2", True)])
+
+patch(root / "rtl/cpu.vhd", [
+    ("   signal tag_data_a                   : std_logic_vector(23 downto 0);\n",
+     "   signal tag_data_a                   : std_logic_vector(19 downto 0);   -- t3_icache16k.apply: {valid, A31, A28..A14}\n", False),
+    ("   signal tag_q_b                      : std_logic_vector(23 downto 0);\n",
+     "   signal tag_q_b                      : std_logic_vector(19 downto 0);\n"
+     "   type t_tagbanks is array(0 to 3) of std_logic_vector(19 downto 0);\n"
+     "   signal tag_q_bank                   : t_tagbanks;\n"
+     "   signal tag_wren_bank                : std_logic_vector(3 downto 0);\n"
+     "   signal fetch_tag                    : unsigned(15 downto 0);\n", False),
+    ("   signal cache_address_b              : std_logic_vector(7 downto 0);\n",
+     "   signal cache_address_b              : std_logic_vector(9 downto 0);\n", False),
+    # tag RAM: one 256 x 24 MLAB -> four 256 x 20 banks
+    (r"   itagram : entity mem\.RamMLAB\n   generic map\n   \(\n      width      => 24,\n      widthad    => 8\n   \)\n"
+     r"   port map\n   \(\n      inclock    => clk1x,\n      wren       => tag_wren_a,\n      data       => tag_data_a,\n"
+     r"      wraddress  => tag_address_a,\n      rdaddress  => tag_address_b,\n      q          => tag_q_b\n   \);\n",
+     "   gtagbank: for i in 0 to 3 generate   -- t3_icache16k.apply: bank = address bits 13:12\n"
+     "   begin\n"
+     "      itagram : entity mem.RamMLAB\n"
+     "      generic map\n"
+     "      (\n"
+     "         width      => 20,\n"
+     "         widthad    => 8\n"
+     "      )\n"
+     "      port map\n"
+     "      (\n"
+     "         inclock    => clk1x,\n"
+     "         wren       => tag_wren_bank(i),\n"
+     "         data       => tag_data_a,\n"
+     "         wraddress  => tag_address_a,\n"
+     "         rdaddress  => tag_address_b,\n"
+     "         q          => tag_q_bank(i)\n"
+     "      );\n"
+     "      -- invalidation (cache-isolated store, savestate reset) clears the line in every bank\n"
+     "      tag_wren_bank(i) <= tag_wren_a when (writebackInvalidateCacheEna = '1' or to_integer(FetchLastAddr(13 downto 12)) = i) else '0';\n"
+     "   end generate;\n"
+     "   tag_q_b   <= tag_q_bank(to_integer(FetchAddr(13 downto 12)));\n"
+     "   fetch_tag <= FetchAddr(31) & FetchAddr(28 downto 14);\n", True),
+    ("   tag_data_a    <= \"0000\"        & std_logic_vector(FetchLastAddr(31 downto 12)) when (writebackInvalidateCacheEna = '1') else\n"
+     "                    mem_tagvalids & std_logic_vector(FetchLastAddr(31 downto 12));\n",
+     "   tag_data_a    <= \"0000\"        & FetchLastAddr(31) & std_logic_vector(FetchLastAddr(28 downto 14)) when (writebackInvalidateCacheEna = '1') else\n"
+     "                    mem_tagvalids & FetchLastAddr(31) & std_logic_vector(FetchLastAddr(28 downto 14));\n", False),
+    ("      generic map ( addr_width => 8, data_width => 32)\n",
+     "      generic map ( addr_width => 10, data_width => 32)   -- t3_icache16k.apply\n", False),
+    ("   cache_address_b <= std_logic_vector(FetchAddr(11 downto 4));\n",
+     "   cache_address_b <= std_logic_vector(FetchAddr(13 downto 4));\n", False),
+    ("   cacheHitTest    <= '1' when (unsigned(tag_q_b(19 downto 0)) = FetchAddr(31 downto 12) and tag_q_b(20 + to_integer(unsigned(FetchAddr(3 downto 2)))) = '1') else '0';\n",
+     "   cacheHitTest    <= '1' when (unsigned(tag_q_b(15 downto 0)) = fetch_tag and tag_q_b(16 + to_integer(unsigned(FetchAddr(3 downto 2)))) = '1') else '0';\n", False),
+    ("                  if (unsigned(tag_q_b(19 downto 0)) = FetchAddr(31 downto 12)) then\n"
+     "                     mem1_tagvalids <= tag_q_b(23 downto 20);\n",
+     "                  if (unsigned(tag_q_b(15 downto 0)) = fetch_tag) then\n"
+     "                     mem1_tagvalids <= tag_q_b(19 downto 16);\n", False),
+    # the stage-1 process has an explicit sensitivity list: add fetch_tag so simulation matches synthesis
+    ("            tag_q_b, blockirqCnt, FetchLastAddr, writebackInvalidateCacheEna, cacheHitTest)",
+     "            tag_q_b, blockirqCnt, FetchLastAddr, writebackInvalidateCacheEna, cacheHitTest, fetch_tag)", False),
+])
+print("t3_icache16k: 16 KB instruction cache (4 tag banks, 10-bit line address)")

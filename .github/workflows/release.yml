@@ -29,12 +29,12 @@ concurrency:
   cancel-in-progress: false
 env:
   # Release recipe = the Tekken 3 game build (docs/CORE_T3.md): every default variant plus the System 12 changes (t3_gpu_cuts,
-  # t3_io_cuts, t3_s12map, the real H8 t3_h8, the GPU freeze fix t3_gp1cancel, the data-cache turbo setting t3_turbo_cache), without the bring-up probe export
+  # t3_io_cuts, t3_s12map, the real H8 t3_h8, the GPU freeze fix t3_gp1cancel, the data-cache turbo setting t3_turbo_cache, the 16 KB instruction cache t3_icache16k), without the bring-up probe export
   # (s11_bootbits; PK_DBG2 tied off by s11_dbg2_zero) and without the diagnostic screen (S11_NO_DIAG), outputs on the rising
   # edge. NUM_PARALLEL_PROCESSORS = 2 as tools/local_build.sh: the fitter's result depends on it, so a release reproduces the
   # bitstream tested on the Pocket byte for byte only with the same value.
   S11_SKIP: s11_bootbits
-  S11_PROBES: t3_gpu_cuts,t3_io_cuts,t3_s12map,t3_h8,t3_gp1cancel,t3_turbo_cache,s11_dbg2_zero
+  S11_PROBES: t3_gpu_cuts,t3_io_cuts,t3_s12map,t3_h8,t3_gp1cancel,t3_turbo_cache,s11_dbg2_zero,t3_icache16k
   QSF_MACROS: |-
     set_global_assignment -name VERILOG_MACRO "S11_POSEDGE_OUT=1"
     set_global_assignment -name VERILOG_MACRO "S11_NO_DIAG=1"
