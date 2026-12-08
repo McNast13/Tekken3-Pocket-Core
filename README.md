@@ -1,10 +1,9 @@
 # Tekken 3 (Namco System 12) for Analogue Pocket (openFPGA)
 
-**Status:** first preview, v0.0.1. Tekken 3 runs on the Pocket with sound and working controls, through the real H8
-sound/input CPU. With the CPU turbo setting "Mem + compute + cache" (the default), fights run at or near 60 fps in some
-match-ups but drop towards 30 fps in heavier moments. A larger instruction cache is the next speed step. The sound is close
-to MAME's but not yet checked in detail. See [docs/CORE_T3.md](docs/CORE_T3.md) for progress and [docs/H8.md](docs/H8.md)
-for the H8.
+**Status:** second preview, v0.0.2. Tekken 3 runs on the Pocket with sound and working controls, through the real H8
+sound/input CPU. With the 16 KB instruction cache most fights hold 58-60 fps; the frame rate still drops to about 40 fps
+for a moment in some fights. The sound is close to MAME's but not yet checked in detail. Play-test feedback and forks are
+welcome. See [docs/CORE_T3.md](docs/CORE_T3.md) for progress and [docs/H8.md](docs/H8.md) for the H8.
 
 A single-game core for **Tekken 3** on the Analogue Pocket, following the
 [Namco System 11 port](https://github.com/McNast13/NamcoSystem11-Pocket). System 12 is a faster System 11
