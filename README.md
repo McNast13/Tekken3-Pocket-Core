@@ -1,6 +1,6 @@
 # Tekken 3 (Namco System 12) for Analogue Pocket (openFPGA)
 
-**Status:** second preview, v0.0.2. Tekken 3 runs on the Pocket with sound and working controls, through the real H8
+**Status:** preview, v0.0.3. Tekken 3 runs on the Pocket with sound and working controls, through the real H8
 sound/input CPU. With the 16 KB instruction cache most fights hold 58-60 fps; the frame rate still drops to about 40 fps
 for a moment in some fights. The sound is close to MAME's but not yet checked in detail. Play-test feedback and forks are
 welcome. See [docs/CORE_T3.md](docs/CORE_T3.md) for progress and [docs/H8.md](docs/H8.md) for the H8.
@@ -21,7 +21,7 @@ accurate recreation of the System 12 hardware, and cannot be on the Pocket's FPG
 
 - **CPU speed.** The real board runs its main CPU at about 50 MHz; the core runs it at the PlayStation's 33.9 MHz. The
   CPU, memory, graphics and DMA share one clock with almost no timing margin left in the FPGA, so it cannot simply be
-  raised. Instead the CPU turbo settings shorten the original memory and compute waits and add a data cache. That gets
+  raised. Instead the core shortens the CPU's original memory and compute waits and adds a data cache. That gets
   some fights to the arcade's 60 fps, but the work inside each frame is not timed as on the real board, and heavy moments
   can still drop to 30 fps.
 - **Space.** The game build fills 93% of the FPGA's logic. To fit, parts of the graphics chip that Tekken 3 never uses (line
@@ -104,21 +104,15 @@ Pocket which files to load (the release zip has the same file).
 | **DIP1 Test** | The board's test switch. On: the game starts in its test menu, where its settings (difficulty, rounds, coinage and so on) are changed. Turn it off again to play normally. |
 | **DIP2 Freeze** | The board's freeze switch, passed to the game. Tekken 3 freezes while it is on; turn it off to carry on. |
 | **Service button (held)** | The cabinet's service button. Switching it on adds a service credit (a free credit); switch it off and on again for another. |
-| **CPU turbo** | How fast the main CPU gets through its work (see below). Default: "Mem + compute + cache". |
+| **FPS counter** | Shows the game's frame rate in the top-right corner: green at 59-60, yellow below. Off by default. |
 
 The core's CPU runs at the PlayStation's 33.9 MHz, but the real System 12 runs it at about 50 MHz, so at the original
-timings Tekken 3 falls to 30 fps in fights. The turbo settings take time out of the CPU's waits instead. Use
-**"Mem + compute + cache"**: it is the setting that plays Tekken 3 closest to the arcade game's speed. The others are kept
-for testing and are painfully slow.
-
-- **Off** - the PlayStation core's original timings.
-- **Memory** - main-RAM reads and writes skip the original memory wait times.
-- **Memory + compute** - as Memory, and the CPU no longer stalls for late load results, the geometry coprocessor (GTE)
-  runs its faster timing, and DMA does not pause between blocks.
-- **Mem + compute + cache** (default, recommended) - as Memory + compute, plus a data cache for main-RAM reads (from the
-  PSX_MiSTer core, where it was switched off). The most faithful way to play Tekken 3 on this core: fights run at or near
-  the arcade's 60 fps in some match-ups. The data cache is still new here, so if you see wrong graphics or a hang, please
-  report it.
+timings Tekken 3 falls to 30 fps in fights. The core always takes time out of the CPU's waits instead: main-RAM reads and
+writes skip the original memory wait times, the CPU no longer stalls for late load results, the geometry coprocessor (GTE)
+runs its faster timing, DMA does not pause between blocks, and a data cache (from the PSX_MiSTer core, where it was
+switched off) speeds up main-RAM reads. Until v0.0.2 this was the "Mem + compute + cache" choice of a "CPU turbo" setting;
+the slower choices were only useful for testing and have been removed. The data cache is still new here, so if you see
+wrong graphics or a hang, please report it.
 
 ## Use of AI
 
