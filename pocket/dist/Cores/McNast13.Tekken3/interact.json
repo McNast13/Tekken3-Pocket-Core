@@ -51,34 +51,6 @@
         "value_off": 0
       },
       {
-        "name": "CPU turbo",
-        "id": 5,
-        "type": "list",
-        "enabled": true,
-        "persist": true,
-        "writeonly": true,
-        "address": "0x50000010",
-        "defaultval": 2,
-        "options": [
-          {
-            "value": 0,
-            "name": "Off"
-          },
-          {
-            "value": 1,
-            "name": "Memory"
-          },
-          {
-            "value": 3,
-            "name": "Memory + compute"
-          },
-          {
-            "value": 2,
-            "name": "Mem + compute + cache"
-          }
-        ]
-      },
-      {
         "name": "FPS counter",
         "id": 6,
         "type": "check",

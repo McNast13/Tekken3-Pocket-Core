@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Tekken 3: the CPU turbo is fixed at "memory + compute + data cache" (the old menu setting 2), with no menu option
+(user decision 2026-12-07: the other settings are painfully slow and nobody should play on them). The three TURBO_* flags
+become constants, so Quartus removes the logic of the slower modes (the original memory waits, the late-load stall, the
+GTE and DMA pauses) and the settings register's turbo bits. Apply after t3_turbo_cache.apply; interact.json no longer
+lists "CPU turbo".
+Usage: t3_turbo_fixed.apply OUTDIR   (S11_PROBES, after t3_turbo_cache)
+"""
+import sys
+from pathlib import Path
+
+f = Path(sys.argv[1]) / "SYSTEM11.sv"
+t = f.read_text()
+for name, old in (("TURBO_MEM", "status[80:79] > 0;"),
+                  ("TURBO_COMP", "status[80:79] >= 2'b10;"),
+                  ("TURBO_CACHE", "status[80:79] == 2'b10;")):
+    lines = [l for l in t.split("\n") if l.strip().startswith(name + " ") and "<=" in l]
+    assert len(lines) == 1 and old in lines[0], f"{name} decode not found (t3_turbo_cache.apply must be applied first)"
+    t = t.replace(lines[0], f"   {name:<14} <= 1'b1;   // t3_turbo_fixed.apply: always memory + compute + data cache")
+f.write_text(t)
+print("t3_turbo_fixed applied")
