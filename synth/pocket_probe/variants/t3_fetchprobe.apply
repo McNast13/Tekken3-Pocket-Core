@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Fetch probe for the Tekken 3 CPU work: what are the MIPS's instruction-fetch stalls? (needs s11_bootbits.apply; use
+instead of s11_stallprobe.apply, same idle test, windows and rows 1 and 9, so the figures compare with t3stall2's).
+t3stall2 (2026-11-16, fight, "Mem + compute + cache"): fetch-only stalls are 14% of the busy clocks, the largest stall
+left. cpu.vhd stalls stage 1 on every uncached fetch (one word per request) and on every instruction-cache miss (a line
+fill of the missing words). This counts the two kinds separately, from the CPU's memory requests in psx_top:
+  instruction request = mem_request and not mem_isData (accepted the same clock); mem_isCache = line fill, else uncached.
+Busy clocks with only the fetch stall bit set are split by the kind of the last instruction request. Averages are per
+frame over 256 vblank intervals (~4 s); a change of the turbo setting restarts the window.
+Rows shown on the diagnostic screen (PK_DBG2 bits):
+  1 [31:0]    = {TURBO_MEM, TURBO_COMP, TURBO_CACHE, 5'b0, windows completed [23:16], clocks per frame / 16 [15:0]}
+  5 [255:224] = {busy / 16, fetch-only stall / 16}
+  7 [223:192] = {fetch-only stall during line fills / 16, fetch-only stall during uncached fetches / 16}
+  6 [191:160] = {line fills per frame, uncached fetches per frame}
+  8 [159:128] = {GPU / DMA register reads per busy frame (0x1F801080-0x1F8010FF, 0x1F801810-0x1F80181F),
+                 other I/O reads per busy frame (0x1F000000-0x1FFFFFFF: shared H8 RAM, timers, ...)}
+                 Polling loops: MAME's GPU and DMA finish at once, so its instruction counts (~265k per fight frame)
+                 have no GPU waits; t3stall2's ~364k advancing clocks per game frame are instructions too (every
+                 unstalled clock moves one into decode), and the gap is suspected to be such polling.
+  9 [127:96]  = {game frames in the window (256 = full speed), largest busy count in one frame / 16}
+Check: row 7 halves add up to row 5's low half (to within rounding).
+Usage: t3_fetchprobe in S11_PROBES after pocket_emu.apply; Tekken 3 only (vsync loop PCs as s11_stallprobe's tekken3).
+"""
+import re, sys
+from pathlib import Path
+
+top = Path(sys.argv[1]) / "rtl/psx_top.vhd"
+t = top.read_text()
+m = re.search(r"   s11_boot_dbg <= \(.*?;\n(?=   dbg_reached_game <= s11_reached_game;)", t, flags=re.S)
+assert m, "s11_boot_dbg assignment not found (s11_bootbits.apply must be applied)"
+pc = 'unsigned(zn_dbg_mipspc)'
+t = t[:m.start()] + f"""   -- t3_fetchprobe.apply: MIPS fetch stalls per frame, line fills vs uncached fetches (Tekken 3 vsync wait loop = idle)
+   t3_fetchprobe : process(clk1x)
+      type acc_t is array (0 to 7) of unsigned(27 downto 0);   -- 256 frames x 566k clocks < 2^28
+      type res_t is array (0 to 7) of unsigned(15 downto 0);
+      variable vbl_d : std_logic := '0';
+      variable turbo_d : std_logic_vector(2 downto 0) := "000";
+      variable n_frm : unsigned(8 downto 0) := (others => '0');
+      variable n_win : unsigned(7 downto 0) := (others => '0');
+      variable c_busy, m_busy : unsigned(31 downto 0) := (others => '0');
+      variable s : acc_t := (others => (others => '0'));    -- 0 busy, 1 fetch, 2 fetch in fill, 3 fetch uncached, 4 fills, 5 uncached, 6 GPU/DMA reads, 7 I/O reads
+      variable s_frm : unsigned(27 downto 0) := (others => '0');
+      variable r : res_t := (others => (others => '0'));
+      variable r_frm, r_max : unsigned(15 downto 0) := (others => '0');
+      variable at_exit, at_exit_d : boolean := false;
+      variable gf, r_gf : unsigned(15 downto 0) := (others => '0');
+      variable kind_fill : boolean := false;                 -- kind of the last instruction request
+      variable idle : boolean;
+   begin
+      if rising_edge(clk1x) then
+         at_exit := {pc} = x"801BBC78";
+         if at_exit and not at_exit_d then gf := gf + 1; end if;
+         at_exit_d := at_exit;
+         s_frm := s_frm + 1;
+         idle := (({pc} >= x"801BBC28" and {pc} <= x"801BBC74") or ({pc} >= x"801B2468" and {pc} <= x"801B2484"));
+         if mem_request = '1' and mem_isData = '0' then
+            kind_fill := mem_isCache = '1';
+            if kind_fill then s(4) := s(4) + 1; else s(5) := s(5) + 1; end if;
+         end if;
+         if mem_request = '1' and mem_isData = '1' and mem_rnw = '1' and not idle then
+            if mem_addressData(28 downto 7) = "1111110000000000100001" or mem_addressData(28 downto 4) = x"1F80181" then
+               s(6) := s(6) + 1;
+            elsif mem_addressData(28 downto 24) = "11111" then
+               s(7) := s(7) + 1;
+            end if;
+         end if;
+         if not idle then
+            c_busy := c_busy + 1;
+            s(0) := s(0) + 1;
+            if ce = '1' and dbg_cpu_stall = "00001" then
+               s(1) := s(1) + 1;
+               if kind_fill then s(2) := s(2) + 1; else s(3) := s(3) + 1; end if;
+            end if;
+         end if;
+         if (TURBO_MEM & TURBO_COMP & TURBO_CACHE) /= turbo_d then
+            n_frm := (others => '0'); m_busy := (others => '0'); c_busy := (others => '0'); gf := (others => '0');
+            s := (others => (others => '0')); s_frm := (others => '0');
+         elsif irq_VBLANK = '1' and vbl_d = '0' then
+            if c_busy > m_busy then m_busy := c_busy; end if;
+            c_busy := (others => '0');
+            n_frm := n_frm + 1;
+            if n_frm = 256 then
+               for i in 0 to 3 loop r(i) := s(i)(27 downto 12); end loop;   -- / 256 frames / 16
+               for i in 4 to 7 loop r(i) := s(i)(23 downto 8); end loop;    -- counts / 256 frames
+               r_frm := s_frm(27 downto 12); r_max := m_busy(19 downto 4); n_win := n_win + 1; r_gf := gf;
+               n_frm := (others => '0'); m_busy := (others => '0'); gf := (others => '0');
+               s := (others => (others => '0')); s_frm := (others => '0');
+            end if;
+         end if;
+         turbo_d := TURBO_MEM & TURBO_COMP & TURBO_CACHE;
+         vbl_d := irq_VBLANK;
+         s11_boot_dbg <= x"00000000" &
+                         std_logic_vector(r(0)) & std_logic_vector(r(1)) &                       -- row 5
+                         std_logic_vector(r(2)) & std_logic_vector(r(3)) &                       -- row 7
+                         std_logic_vector(r(4)) & std_logic_vector(r(5)) &                       -- row 6
+                         std_logic_vector(r(6)) & std_logic_vector(r(7)) &                       -- row 8
+                         std_logic_vector(r_gf) & std_logic_vector(r_max) &                      -- row 9
+                         x"0000000000000000" &
+                         TURBO_MEM & TURBO_COMP & TURBO_CACHE & "00000" & std_logic_vector(n_win) & std_logic_vector(r_frm);   -- row 1
+      end if;
+   end process;
+""" + t[m.end():]
+top.write_text(t)
+print("t3_fetchprobe applied")

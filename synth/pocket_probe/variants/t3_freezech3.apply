@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Freeze catcher, second part: SDRAM channel 3 on diagnostic row 9 (apply after t3_freezeprobe.apply).
+Freeze #2 (2026-11-16, rel001 on "Memory + compute", 63 min of attract): picture frozen AND the music stopped. The H8's
+program reader (SPROG), the C352 wave reader and the System 12 ROM DMA (s12_romdma, DMA channel 5) share SDRAM channel 3,
+so a stuck channel-3 read would stop the H8, stall DMA (the GPU then waits for its command words) and freeze the game.
+Row 9 gets the live channel-3 state around the GPU block states t3_freezegpu puts in [119:104]:
+  9 [127:96] = {sprog_st [1:0], wave_st [1:0], s12_sd_busy, c76_sprog_rd, c76_wave_rd, clr_active,
+                (t3_freezegpu's block states) [119:104], channel-3 completions (sdramCh3_done, free-running) [7:0]}
+sprog_st / wave_st: 0 idle, 1 waiting for the SDRAM, 2 data held. Two photos a few seconds apart show whether channel 3
+still completes reads (the counter moves) or is stuck (same count, a reader in state 1 or s12_sd_busy set).
+Usage: t3_freezech3 in S11_PROBES after t3_freezeprobe (and t3_freezegpu).
+"""
+import sys
+from pathlib import Path
+
+f = Path(sys.argv[1]) / "SYSTEM11.sv"
+t = f.read_text()
+old = "assign PK_DBG2 = s11_boot_dbg;"
+assert t.count(old) == 1, "PK_DBG2 assign not found (s11_bootbits.apply must be applied)"
+i = t.index(old)
+line_end = t.index("\n", i)
+t = t[:i] + """// t3_freezech3.apply: row 9 = SDRAM channel 3 state (SPROG / wave / ROM DMA readers) and a completion counter
+reg [7:0] t3_ch3_done_cnt = 8'd0;
+always @(posedge clk_1x) if (sdramCh3_done) t3_ch3_done_cnt <= t3_ch3_done_cnt + 1'b1;
+assign PK_DBG2 = {s11_boot_dbg[287:128],
+                  sprog_st, wave_st, s12_sd_busy, c76_sprog_rd, c76_wave_rd, clr_active, s11_boot_dbg[119:104], t3_ch3_done_cnt,
+                  s11_boot_dbg[95:0]};""" + t[line_end:]
+f.write_text(t)
+print("t3_freezech3 applied")

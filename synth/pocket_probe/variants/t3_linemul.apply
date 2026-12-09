@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""GPU speed: the per-scanline colour/texture start values take one clock per multiply instead of two.
+gpu_poly computes each line's start values (work_R/G/B/U/V = base + dx * xStart + dy * y) on one shared multiplier
+(gpu-mul-narrow, gpu-mul-retime), alternating CALCLINE (register the operands) and CALCLINEADD (add the product): 2 clocks
+per multiply, 8 per line for a textured polygon, 20 for a Gouraud-shaded textured one. Here CALCLINE registers the next
+operands and, in the same clock, adds the product of the previous ones (registered operands, so the multiply-add path
+is the one CALCLINEADD already has); CALCLINEADD only adds the last product: 5 clocks per textured line, 11 shaded.
+Simulation (tests/gpu/run_gpuframe.sh, MAME frame 7818): Tekken 3's polygons are small (~11 pixels per line) and
+CALCLINE + CALCLINEADD took ~108,000 of 856,000 clk2x.
+Usage: S11_PROBES=...,t3_linemul (any position after the defaults).
+"""
+import sys
+from pathlib import Path
+
+f = Path(sys.argv[1]) / "rtl/gpu_poly.vhd"
+t = f.read_text()
+
+
+def sub1(old, new):
+    global t
+    assert t.count(old) == 1, "not found once: " + old[:70]
+    t = t.replace(old, new)
+
+
+sub1("   signal lineMulStep         : integer range 0 to 9 := 0;\n",
+     "   signal lineMulStep         : integer range 0 to 9 := 0;\n"
+     "   signal lineAccStep         : integer range 0 to 9 := 0;      -- t3_linemul.apply: step whose product is ready\n"
+     "   signal lineAccPend         : std_logic := '0';\n")
+sub1("""                     if rec_shading='1' then lineMulStep<=0; else lineMulStep<=6; end if;
+                     state<=CALCLINE;""",
+     """                     if rec_shading='1' then lineMulStep<=0; else lineMulStep<=6; end if;
+                     lineAccPend<='0';
+                     state<=CALCLINE;""")
+sub1("""               when CALCLINE =>
+                  mulOp1 <= mulIn1; mulOp2 <= mulIn2(12 downto 0);
+                  state<=CALCLINEADD;
+
+               when CALCLINEADD =>
+                  case lineMulStep is
+                     when 0 | 1 => work_R <= sum_R;
+                     when 2 | 3 => work_G <= sum_G;
+                     when 4 | 5 => work_B <= sum_B;
+                     when 6 | 7 => work_U <= sum_U;
+                     when 8 | 9 => work_V <= sum_V;
+                     when others => null;
+                  end case;
+                  if lineMulStep=9 or (lineMulStep=5 and rec_texture='0') then
+                     state<=lineNextState;
+                  else lineMulStep<=lineMulStep+1;state<=CALCLINE; end if;
+""",
+     """               -- t3_linemul.apply: issue step lineMulStep, add the product of step lineAccStep (issued last clock)
+               when CALCLINE =>
+                  mulOp1 <= mulIn1; mulOp2 <= mulIn2(12 downto 0);
+                  if lineAccPend='1' then
+                     case lineAccStep is
+                        when 0 | 1 => work_R <= sum_R;
+                        when 2 | 3 => work_G <= sum_G;
+                        when 4 | 5 => work_B <= sum_B;
+                        when 6 | 7 => work_U <= sum_U;
+                        when 8 | 9 => work_V <= sum_V;
+                        when others => null;
+                     end case;
+                  end if;
+                  lineAccStep<=lineMulStep; lineAccPend<='1';
+                  if lineMulStep=9 or (lineMulStep=5 and rec_texture='0') then
+                     state<=CALCLINEADD;
+                  else lineMulStep<=lineMulStep+1; end if;
+
+               when CALCLINEADD =>
+                  case lineAccStep is
+                     when 0 | 1 => work_R <= sum_R;
+                     when 2 | 3 => work_G <= sum_G;
+                     when 4 | 5 => work_B <= sum_B;
+                     when 6 | 7 => work_U <= sum_U;
+                     when 8 | 9 => work_V <= sum_V;
+                     when others => null;
+                  end case;
+                  lineAccPend<='0';
+                  state<=lineNextState;
+""")
+f.write_text(t)
+print("t3_linemul applied")

@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""GPU speed: the polygon edge-slope dividers and the gradient reciprocal produce two bits per clock instead of one.
+gpu_poly waits in CALCBOUNDARY2 for div1..3 (45-bit dividend, 11-bit divisor, gpu-recip): 46 clocks per triangle with
+divider.vhd's bits_per_cycle = 1. A copy of divider.vhd with bits_per_cycle = 2 (entity divider2, the same algorithm
+unrolled twice per clock, so the same quotient and remainder) is used for the GPU's dividers only; the CPU keeps
+divider.vhd (its DIV timing stays as it is).
+psx_gpu_recip_unit (the gradients' shared reciprocal, started with the edge divisions) takes 33 clocks, and gpu_poly never
+looked at its recipReady: the 46-clock edge divisions always outlasted it. With 25-clock divisions it would not, so
+gpu_poly now also waits in CALCBOUNDARY2 for recipReady (gpu_line already does), and the reciprocal's restoring
+division also does two steps per clock (17 clocks; the same steps, so the same reciprocal).
+Simulation (tests/gpu/run_gpuframe.sh, MAME frame 7818): CALCBOUNDARY2 took ~87,000 of 856,000 clk2x (1,790 triangles).
+Usage: S11_PROBES=...,t3_div2 (any position after the defaults).
+"""
+import sys
+from pathlib import Path
+
+rtl = Path(sys.argv[1]) / "rtl"
+
+
+def sub1(t, old, new):
+    assert t.count(old) == 1, "not found once: " + old[:70]
+    return t.replace(old, new)
+
+
+d = (rtl / "divider.vhd").read_text()
+d = sub1(d, "entity divider is", "entity divider2 is   -- t3_div2.apply: divider.vhd with two quotient bits per clock")
+d = sub1(d, "architecture arch of divider is", "architecture arch of divider2 is")
+d = sub1(d, "   constant bits_per_cycle : integer := 1;", "   constant bits_per_cycle : integer := 2;")
+(rtl / "gpu_divider2.vhd").write_text(d)
+
+q = (rtl / "psx.qip").read_text()
+q = sub1(q, "set_global_assignment -name VHDL_FILE [file join $::quartus(qip_path) divider.vhd ]\n",
+         "set_global_assignment -name VHDL_FILE [file join $::quartus(qip_path) divider.vhd ]\n"
+         "set_global_assignment -name VHDL_FILE [file join $::quartus(qip_path) gpu_divider2.vhd ]\n")
+(rtl / "psx.qip").write_text(q)
+
+g = (rtl / "gpu.vhd").read_text()
+g = sub1(g, "         idivider : entity work.divider\n", "         idivider : entity work.divider2   -- t3_div2.apply\n")
+g = sub1(g, "      gradValid            => poly_gradValid,\n",
+         "      gradValid            => poly_gradValid,\n      recipReady           => recipReady,   -- t3_div2.apply\n")
+(rtl / "gpu.vhd").write_text(g)
+
+# gpu_poly: wait for the reciprocal too (div1.done is a one-clock pulse: remember it)
+p = (rtl / "gpu_poly.vhd").read_text()
+p = sub1(p, "      gradIdx              : out unsigned(3 downto 0) := (others => '0');\n",
+         "      gradIdx              : out unsigned(3 downto 0) := (others => '0');\n"
+         "      recipReady           : in  std_logic;   -- t3_div2.apply\n")
+p = sub1(p, "   signal denom               : integer range -16777216 to 16777215;\n",
+         "   signal denom               : integer range -16777216 to 16777215;\n"
+         "   signal divDoneSeen         : std_logic := '0';   -- t3_div2.apply: div1.done came, waiting for recipReady\n")
+p = sub1(p, "               when CALCBOUNDARY1 =>\n                  state <= CALCBOUNDARY2;\n",
+         "               when CALCBOUNDARY1 =>\n                  state <= CALCBOUNDARY2;\n                  divDoneSeen <= '0';\n")
+p = sub1(p, "                  diffY21 <= to_signed(vt(2).y - vt(1).y, 13);\n                  \n                  if (div1.done = '1') then\n",
+         "                  diffY21 <= to_signed(vt(2).y - vt(1).y, 13);\n                  \n"
+         "                  if (div1.done = '1') then divDoneSeen <= '1'; end if;\n"
+         "                  if ((div1.done = '1' or divDoneSeen = '1') and recipReady = '1') then   -- t3_div2.apply\n")
+(rtl / "gpu_poly.vhd").write_text(p)
+
+# reciprocal: two restoring-division steps per clock
+r = (rtl / "psx_gpu_recip_unit.vhd").read_text()
+r = sub1(r, """         elsif (step > 0) then
+            if (step = 33) then acc := (0 => '1', others => '0'); else acc := remAcc & '0'; end if;
+            if (acc >= ('0' & dAbs)) then
+               acc := acc - ('0' & dAbs);
+               recip <= recip(31 downto 0) & '1';
+            else
+               recip <= recip(31 downto 0) & '0';
+            end if;
+            remAcc <= acc(19 downto 0);
+            step   <= step - 1;
+            if (step = 1) then ready <= '1'; end if;
+         end if;""", """         elsif (step > 0) then
+            -- t3_div2.apply: two steps per clock (the last clock does one: 33 steps)
+            rv := recip; rem2 := remAcc; sv := step;
+            for k in 1 to 2 loop
+               if (sv > 0) then
+                  if (sv = 33) then acc := (0 => '1', others => '0'); else acc := rem2 & '0'; end if;
+                  if (acc >= ('0' & dAbs)) then
+                     acc := acc - ('0' & dAbs);
+                     rv := rv(31 downto 0) & '1';
+                  else
+                     rv := rv(31 downto 0) & '0';
+                  end if;
+                  rem2 := acc(19 downto 0);
+                  sv := sv - 1;
+               end if;
+            end loop;
+            recip  <= rv;
+            remAcc <= rem2;
+            step   <= sv;
+            if (sv = 0) then ready <= '1'; end if;
+         end if;""")
+r = sub1(r, "      variable carry   : unsigned(0 downto 0);\n",
+         "      variable carry   : unsigned(0 downto 0);\n"
+         "      variable rv      : unsigned(32 downto 0);     -- t3_div2.apply\n"
+         "      variable rem2    : unsigned(19 downto 0);\n"
+         "      variable sv      : integer range 0 to 33;\n")
+(rtl / "psx_gpu_recip_unit.vhd").write_text(r)
+print("t3_div2 applied")

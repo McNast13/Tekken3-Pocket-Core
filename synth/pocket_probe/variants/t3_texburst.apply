@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""GPU speed: a texture cache miss fetches the whole aligned 32-byte line (4 VRAM words, one burst) instead of one word.
+The pixel pipeline's texture cache is 256 words, direct mapped; tag_addr's low two bits are the word within an aligned
+32-byte line (texture address bits 4:3), and the tag (tag_data) is the same for all four words of a line. On the Pocket a
+VRAM read costs ~10 clk2x before the first word and 2 clk2x per further word (PSRAM, tests/gpu/run_vram_sim.sh), so four
+words cost about 16 clocks against ~4 x 10 for four separate misses, and texels are mostly walked along a row.
+Simulation (tests/gpu/run_gpuframe.sh, MAME frame 7818, the heaviest attract fight): ~16,000 single-word misses per frame
+cost ~256,000 of 856,000 clk2x.
+Cache contents are VRAM words keyed by address, so a prefetched word is the same word a later miss would have read;
+invalidation (clearCacheTexture) is unchanged.
+Usage: S11_PROBES=...,t3_texburst (any position after the defaults; no_texfilter keeps the filter path that uses
+REQUESTMORETEXTURE single-word fetches out of the build).
+"""
+import re
+import sys
+from pathlib import Path
+
+f = Path(sys.argv[1]) / "rtl/gpu_pixelpipeline.vhd"
+t = f.read_text()
+
+
+def sub1(old, new):
+    global t
+    assert t.count(old) == 1, "not found once: " + old[:70]
+    t = t.replace(old, new)
+
+
+# a miss requests the aligned line: X halfword bits 3:0 = 0, 16 halfwords = 4 words; fill from the line's first index
+m = re.search(r"( +)tag_address_a   <= tag_addr\(0\);\n +cache_address_a <= tag_addr\(0\);\n[ \t]*\n"
+              r" +reqVRAMXPos <= stage0_textaddr\(0\)\(10 downto 1\);\n +reqVRAMYPos <= stage0_textaddr\(0\)\(20 downto 11\);\n"
+              r" +reqVRAMSize <= to_unsigned\(1, 11\);\n", t)
+assert m and len(re.findall(r"tag_address_a   <= tag_addr\(0\);", t)) == 1, "miss branch not found"
+i = m.group(1)
+t = t[:m.start()] + (f'{i}tag_address_a   <= tag_addr(0)(7 downto 2) & "00";              -- t3_texburst.apply\n'
+                     f'{i}cache_address_a <= tag_addr(0)(7 downto 2) & "00";\n'
+                     f'{i}reqVRAMXPos <= stage0_textaddr(0)(10 downto 5) & "0000";\n'
+                     f'{i}reqVRAMYPos <= stage0_textaddr(0)(20 downto 11);\n'
+                     f'{i}reqVRAMSize <= to_unsigned(16, 11);\n') + t[m.end():]
+# each word goes to the next cache index; the tag write (one clock after the word) to the next tag index
+sub1("""            if (vram_DOUT_READY = '1') then
+               tag_wren_a    <= '1';
+            end if;""",
+     """            if (vram_DOUT_READY = '1') then
+               tag_wren_a    <= '1';
+               cache_address_a <= cache_address_a + 1;    -- t3_texburst.apply: the cache took this word just now
+            end if;
+            if (tag_wren_a = '1') then
+               tag_address_a <= tag_address_a + 1;        -- t3_texburst.apply: the tag RAM writes this clock
+            end if;""")
+f.write_text(t)
+print("t3_texburst applied")

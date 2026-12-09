@@ -25,7 +25,13 @@ Rows shown on the diagnostic screen (PK_DBG2 bits):
 Check: advance + s1 + s2 + s3 + s4 + dma + multi + ce0 = busy (to within rounding); ce0 is no longer shown (0 in every
 measurement so far: t3stall1, t3boot2). A game frame ends when the CPU leaves the vsync wait loop: Tekken 3 at PC 0x801BBC78
 (the instruction after the loop), 60 per second in MAME's attract mode (tools: scratch fps.lua, 2026-11-14).
-Usage: [STALL_GAME=tekken3] s11_stallprobe.apply OUTDIR   (S11_PROBES, after pocket_emu.apply)
+STALL_WORST=1 (for play tests: nobody can fight on the diagnostic screen): windows are 64 vblank intervals (~1 s, so the
+game-frame count is out of 64) and the rows hold the WORST recent window = the one with the fewest game frames, among
+windows with at least 28 game frames (below that the game is loading, not fighting). Windows are grouped in buckets of 32
+(~34 s); the rows show the worst window of the current and the previous bucket, so a drop stays on screen for 34-68 s:
+play, see the drop on the FPS counter, then switch the diagnostic screen on and photograph it. Game frames = FFFF: no
+window has qualified yet.
+Usage: [STALL_GAME=tekken3] [STALL_WORST=1] s11_stallprobe.apply OUTDIR   (S11_PROBES, after pocket_emu.apply)
 """
 import os, re, sys
 from pathlib import Path
@@ -37,7 +43,7 @@ assert m, "s11_boot_dbg assignment not found (s11_bootbits.apply must be applied
 t = t[:m.start()] + """   -- s11_stallprobe.apply: MIPS busy clocks per frame by stall cause (tekkenac vsync wait loop = idle)
    s11_stallprobe : process(clk1x)
       type acc_t is array (0 to 8) of unsigned(27 downto 0);   -- 256 frames x 566k clocks < 2^28
-      type res_t is array (0 to 8) of unsigned(15 downto 0);
+      type res_t is array (0 to 11) of unsigned(15 downto 0);   -- 0-8 as acc_t, 9 clocks per frame, 10 largest busy, 11 game frames
       variable vbl_d : std_logic := '0';
       variable turbo_d : std_logic_vector(2 downto 0) := "000";
       variable idle : std_logic := '0';
@@ -47,11 +53,12 @@ t = t[:m.start()] + """   -- s11_stallprobe.apply: MIPS busy clocks per frame by
       variable c_busy, m_busy : unsigned(31 downto 0) := (others => '0');
       variable s : acc_t := (others => (others => '0'));    -- 0 busy, 1 advance, 2 s1, 3 s2, 4 s3, 5 s4, 6 dma, 7 multi, 8 ce0
       variable s_frm : unsigned(27 downto 0) := (others => '0');
-      variable r : res_t := (others => (others => '0'));
-      variable r_frm, r_max : unsigned(15 downto 0) := (others => '0');
+      variable r, nw : res_t := (others => (others => '0'));
+      variable w0, w1 : res_t := (11 => x"FFFF", others => x"0000");   -- worst window of the current / previous bucket
+      variable n_bkt : unsigned(4 downto 0) := (others => '0');
       variable st : std_logic_vector(4 downto 0);
       variable at_exit, at_exit_d : boolean := false;
-      variable gf, r_gf : unsigned(15 downto 0) := (others => '0');   -- game frames: vsync-loop exits
+      variable gf : unsigned(15 downto 0) := (others => '0');   -- game frames: vsync-loop exits
    begin
       if rising_edge(clk1x) then
          if IDLE_TEST then idle := '1'; else idle := '0'; end if;
@@ -80,14 +87,15 @@ t = t[:m.start()] + """   -- s11_stallprobe.apply: MIPS busy clocks per frame by
          if (TURBO_MEM & TURBO_COMP & TURBO_CACHE) /= turbo_d then
             n_frm := (others => '0'); m_busy := (others => '0'); c_busy := (others => '0'); gf := (others => '0');
             s := (others => (others => '0')); s_frm := (others => '0');
+            w0 := (11 => x"FFFF", others => x"0000"); w1 := (11 => x"FFFF", others => x"0000"); n_bkt := (others => '0');
          elsif irq_VBLANK = '1' and vbl_d = '0' then
             if c_busy > m_busy then m_busy := c_busy; end if;
             c_busy := (others => '0');
             n_frm := n_frm + 1;
-            if n_frm = 256 then
-               for i in 0 to 8 loop r(i) := s(i)(27 downto 12); end loop;   -- / 256 frames / 16
-               r_frm := s_frm(27 downto 12); r_max := m_busy(19 downto 4); n_win := n_win + 1; r_gf := gf;
-               n_frm := (others => '0'); m_busy := (others => '0'); gf := (others => '0');
+            if n_frm = WIN_N then
+               for i in 0 to 8 loop nw(i) := s(i)(WIN_HI downto WIN_LO); end loop;   -- / frames in the window / 16
+               nw(9) := s_frm(WIN_HI downto WIN_LO); nw(10) := m_busy(19 downto 4); nw(11) := gf; n_win := n_win + 1;
+SELECT_BLOCK               n_frm := (others => '0'); m_busy := (others => '0'); gf := (others => '0');
                s := (others => (others => '0')); s_frm := (others => '0');
             end if;
          end if;
@@ -98,9 +106,9 @@ t = t[:m.start()] + """   -- s11_stallprobe.apply: MIPS busy clocks per frame by
                          std_logic_vector(r(2)) & std_logic_vector(r(3)) &                       -- row 7
                          std_logic_vector(r(4)) & std_logic_vector(r(5)) &                       -- row 6
                          std_logic_vector(r(6)) & std_logic_vector(r(7)) &                       -- row 8
-                         std_logic_vector(r_gf) & std_logic_vector(r_max) &                      -- row 9
+                         std_logic_vector(r(11)) & std_logic_vector(r(10)) &                      -- row 9
                          x"0000000000000000" &
-                         TURBO_MEM & TURBO_COMP & TURBO_CACHE & "00000" & std_logic_vector(n_win) & std_logic_vector(r_frm);   -- row 1
+                         TURBO_MEM & TURBO_COMP & TURBO_CACHE & "00000" & std_logic_vector(n_win) & std_logic_vector(r(9));   -- row 1
       end if;
    end process;
 """ + t[m.end():]
@@ -110,5 +118,12 @@ idle = {"tekkenac": f'({pc} >= x"8004B5C4" and {pc} <= x"8004B5D4")',
 t = t.replace("IDLE_TEST", idle[os.environ.get("STALL_GAME", "tekkenac")])
 exit_pc = {"tekkenac": "false", "tekken3": f'{pc} = x"801BBC78"'}
 t = t.replace("GAME_FRAME_TEST", exit_pc[os.environ.get("STALL_GAME", "tekkenac")])
+worst = os.environ.get("STALL_WORST") == "1"
+t = t.replace("WIN_N", "64" if worst else "256").replace("WIN_HI", "25" if worst else "27").replace("WIN_LO", "10" if worst else "12")
+t = t.replace("SELECT_BLOCK", '''               if gf >= 28 and gf < w0(11) then w0 := nw; end if;
+               if w0(11) <= w1(11) then r := w0; else r := w1; end if;
+               n_bkt := n_bkt + 1;
+               if n_bkt = 0 then w1 := w0; w0 := (11 => x"FFFF", others => x"0000"); end if;
+''' if worst else "               r := nw;\n")
 top.write_text(t)
-print("s11_stallprobe applied")
+print("s11_stallprobe applied" + (" (worst-window mode)" if worst else ""))

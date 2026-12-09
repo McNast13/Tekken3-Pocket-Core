@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Freeze catcher v3: which GPU block is stuck, on which command (apply after t3_freezeprobe, before t3_freezech3).
+Freeze #3 (2026-11-16, 25 min of attract, close-up of Lei): GPUSTAT bit 26 = 0 because proc_idle = 0, yet no block asks
+for FIFO words, the pixel pipeline, VRAM access and gpu_poly are idle and DMA is idle; the frame stopped mid-draw (a hand
+missing, the HUD half drawn, a stray blue sliver at the top). dbg_cmd read 0x00, which the dispatch cannot latch, so this
+captures the dispatched words directly.
+gpu.vhd gains: the last dispatched GP0 command word, the first word a block reads after it (the first vertex or
+coordinate), the command byte dispatched before it, and the state of gpu_rect, gpu_vram2vram, gpu_fillVram and
+gpu_cpu2vram (each block gets a dbg_st port = tState'pos(state)).
+Rows changed from t3_freezeprobe (latched with the rest at the freeze):
+  1 [31:0]    = {TURBO_MEM, TURBO_COMP, TURBO_CACHE, frozen, 4'b0, previous command byte [23:16], game frames [15:0]}
+  6 [191:160] = last dispatched command word
+  8 [159:128] = first word read after it
+  9 [119:104] = {gpu_rect state [3:0], gpu_vram2vram state [3:0], gpu_fillVram state [3:0], gpu_cpu2vram state [3:0]}
+                (row 9's other bits come from t3_freezech3: SDRAM channel 3)
+State numbers are the order of each block's tState list (0 = IDLE).
+Usage: S11_PROBES=...,t3_freezeprobe,t3_freezegpu,t3_freezech3,...
+"""
+import re, sys
+from pathlib import Path
+
+rtl = Path(sys.argv[1]) / "rtl"
+
+
+def sub(text, old, new, count=1):
+    assert text.count(old) == count, (old[:70], text.count(old))
+    return text.replace(old, new)
+
+
+# 1. each block exposes its state
+for name in ("gpu_rect", "gpu_vram2vram", "gpu_fillVram", "gpu_cpu2vram"):
+    f = rtl / f"{name}.vhd"
+    t = f.read_text()
+    t = re.sub(r"(\n\s*done\s*: out std_logic := '0';)",
+               r"\1\n      dbg_st               : out std_logic_vector(3 downto 0) := (others => '0');   -- t3_freezegpu.apply",
+               t, count=1)
+    assert "dbg_st" in t, name
+    i = t.rindex("end architecture;")
+    t = t[:i] + "   dbg_st <= std_logic_vector(to_unsigned(tState'pos(state), 4));   -- t3_freezegpu.apply\n" + t[i:]
+    f.write_text(t)
+
+# 2. gpu.vhd: wire the block states, capture the dispatched words, new outputs
+f = rtl / "gpu.vhd"
+t = f.read_text()
+t = sub(t, "      dbg_procstate              : out std_logic_vector(31 downto 0) := (others => '0');\n",
+        "      dbg_procstate              : out std_logic_vector(31 downto 0) := (others => '0');\n"
+        "      dbg_t3cmd                  : out std_logic_vector(31 downto 0) := (others => '0');   -- t3_freezegpu.apply\n"
+        "      dbg_t3param                : out std_logic_vector(31 downto 0) := (others => '0');\n"
+        "      dbg_t3prev                 : out std_logic_vector(7 downto 0) := (others => '0');\n"
+        "      dbg_t3blocks               : out std_logic_vector(15 downto 0) := (others => '0');\n")
+t = sub(t, "   signal dbg_cmd : std_logic_vector(7 downto 0) := (others => '0');\n",
+        "   signal dbg_cmd : std_logic_vector(7 downto 0) := (others => '0');\n"
+        "   signal t3_cmd, t3_param : std_logic_vector(31 downto 0) := (others => '0');   -- t3_freezegpu.apply\n"
+        "   signal t3_prev : std_logic_vector(7 downto 0) := (others => '0');\n"
+        "   signal t3_want_param : std_logic := '0';\n"
+        "   signal rect_dbg_st, vram2vram_dbg_st, vramFill_dbg_st, cpu2vram_dbg_st : std_logic_vector(3 downto 0);\n")
+for blk in ("rect", "vram2vram", "vramFill", "cpu2vram"):
+    t = sub(t, f"      done                 => {blk}_done,\n",
+            f"      done                 => {blk}_done,\n      dbg_st               => {blk}_dbg_st,   -- t3_freezegpu.apply\n")
+t = sub(t, "                  dbg_cmd             <= std_logic_vector(cmdNew);  -- 2026-06-27: latch the command the GPU dispatches\n",
+        "                  dbg_cmd             <= std_logic_vector(cmdNew);  -- 2026-06-27: latch the command the GPU dispatches\n"
+        "                  t3_prev             <= t3_cmd(31 downto 24);       -- t3_freezegpu.apply\n"
+        "                  t3_cmd              <= fifoIn_Dout;\n"
+        "                  t3_want_param       <= '1';\n")
+t = sub(t, "            if (fifoIn_Valid = '1' and proc_idle = '1') then\n",
+        "            if (fifoIn_Valid = '1' and proc_idle = '0' and t3_want_param = '1') then   -- t3_freezegpu.apply\n"
+        "               t3_param      <= fifoIn_Dout;\n"
+        "               t3_want_param <= '0';\n"
+        "            end if;\n\n"
+        "            if (fifoIn_Valid = '1' and proc_idle = '1') then\n")
+i = t.rindex("end architecture;")
+t = t[:i] + ("   dbg_t3cmd    <= t3_cmd;   -- t3_freezegpu.apply\n"
+             "   dbg_t3param  <= t3_param;\n"
+             "   dbg_t3prev   <= t3_prev;\n"
+             "   dbg_t3blocks <= rect_dbg_st & vram2vram_dbg_st & vramFill_dbg_st & cpu2vram_dbg_st;\n") + t[i:]
+f.write_text(t)
+
+# 3. psx_top: signals, port map, the freeze probe's rows
+f = rtl / "psx_top.vhd"
+t = f.read_text()
+t = sub(t, "   signal dbg_procstate_sig               : std_logic_vector(31 downto 0);\n",
+        "   signal dbg_procstate_sig               : std_logic_vector(31 downto 0);\n"
+        "   signal t3_gcmd, t3_gparam              : std_logic_vector(31 downto 0);   -- t3_freezegpu.apply\n"
+        "   signal t3_gprev                        : std_logic_vector(7 downto 0);\n"
+        "   signal t3_gblocks                      : std_logic_vector(15 downto 0);\n")
+t = sub(t, "      dbg_procstate                  => dbg_procstate_sig,\n",
+        "      dbg_procstate                  => dbg_procstate_sig,\n"
+        "      dbg_t3cmd                      => t3_gcmd,   -- t3_freezegpu.apply\n"
+        "      dbg_t3param                    => t3_gparam,\n"
+        "      dbg_t3prev                     => t3_gprev,\n"
+        "      dbg_t3blocks                   => t3_gblocks,\n")
+assert "t3_freezeprobe : process" in t, "t3_freezeprobe.apply must be applied first"
+t = sub(t, "      variable r_stat, r_proc, r_chcr, r_dma, r_corr : std_logic_vector(31 downto 0) := (others => '0');\n",
+        "      variable r_stat, r_proc, r_chcr, r_dma, r_corr : std_logic_vector(31 downto 0) := (others => '0');\n"
+        "      variable r_prev : std_logic_vector(7 downto 0) := (others => '0');   -- t3_freezegpu.apply\n")
+t = sub(t, "            r_chcr := dma2_chcr2;\n            r_dma  := dma2_state & dma2_chan & \"00\" & dma2_madr;\n            r_corr := dma2_corrupt_src;\n",
+        "            r_chcr := t3_gcmd;     -- t3_freezegpu.apply: row 6 = last command word\n"
+        "            r_dma  := t3_gparam;   -- row 8 = first word read after it\n"
+        "            r_corr := x\"00\" & t3_gblocks & x\"00\";   -- row 9 [119:104] = block states\n"
+        "            r_prev := t3_gprev;\n")
+t = sub(t, "TURBO_MEM & TURBO_COMP & TURBO_CACHE & frozen & \"000000000000\" & std_logic_vector(gf);",
+        "TURBO_MEM & TURBO_COMP & TURBO_CACHE & frozen & \"0000\" & r_prev & std_logic_vector(gf);")
+f.write_text(t)
+print("t3_freezegpu applied")

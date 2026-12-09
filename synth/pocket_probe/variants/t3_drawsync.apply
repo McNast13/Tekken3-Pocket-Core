@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Tekken 3: wait for the previous display list before starting the next (a DrawSync the real board never needed).
+EXPERIMENT (2026-11-17), not a release change until tested on the Pocket and agreed.
+MAME: Tekken 3 never calls DrawSync. After VSync it starts its lists with libgpu's DrawOTag (_addque2 at 0x801EAA3C:
+if DMA channel 2 is still busy the list is only queued) and at once starts rewriting the previous frame's list. The real
+board always finishes a frame's drawing within the frame, so the list is never rewritten while it is drawn. If the core's
+GPU is slower on a heavy frame, the CPU overwrites list nodes the DMA has not reached yet (suspected cause of the freezes:
+a 0x2F quad cut short, missing body parts).
+The fix turns _addque2's "DMA busy -> queue" branch into "DMA busy -> read CHCR again": at 0x801EAA54
+  bnez v0, 0x801EAAD0  (0x1440001E)  ->  bnez v0, 0x801EAA3C  (0x1440FFF9)
+so DrawOTag waits until the previous list is drawn, as it would have found it on the real board. The BIOS loader writes
+this word as two halfword stores (low half 0x001E first, MAME watchpoint); the RAM write path swaps 0x001E for 0xFFF9 when
+it is stored to 0x001EAA54 (with a word store, only when the high half is 0x1440). Nothing else is changed.
+Usage: in S11_PROBES after t3_s12map; Tekken 3 only.
+"""
+import sys
+from pathlib import Path
+
+f = Path(sys.argv[1]) / "rtl/memorymux.vhd"
+t = f.read_text()
+old = """                           ram_be        <= mem_writeMask;
+                           ram_dataWrite <= mem_dataWrite;
+                        elsif (zn_system11 = '1' and mem_rnw = '1' and mem_addressData(28 downto 0) >= 16#1FC00000#) then"""
+assert t.count(old) == 1, "memorymux RAM write not found"
+t = t.replace(old, """                           ram_be        <= mem_writeMask;
+                           ram_dataWrite <= mem_dataWrite;
+                           -- t3_drawsync.apply: _addque2's "DMA busy -> queue" branch becomes "DMA busy -> check again"
+                           if (mem_addressData(21 downto 2) = x"7AA95" and mem_writeMask(1 downto 0) = "11" and
+                               mem_dataWrite(15 downto 0) = x"001E" and
+                               (mem_writeMask(3 downto 2) = "00" or mem_dataWrite(31 downto 16) = x"1440")) then
+                              ram_dataWrite(15 downto 0) <= x"FFF9";
+                           end if;
+                        elsif (zn_system11 = '1' and mem_rnw = '1' and mem_addressData(28 downto 0) >= 16#1FC00000#) then""")
+f.write_text(t)
+print("t3_drawsync applied")

@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Freeze catcher for Tekken 3 (needs s11_bootbits.apply; use instead of the other s11_boot_dbg probes).
+t3fetch2 froze after ~90 min of attract mode on "Mem + compute + cache" (2026-11-16): the MIPS sat in the loop at
+0x801EAA70-0x801EAA88 reading GPUSTAT for bit 26 (ready to receive a command), 56,620 reads a frame, 0 game frames, so the
+GPU never finished a command. MAME's GP0 census over 2 h of attract found no line or VRAM -> CPU commands (the two blocks
+t3_gpu_cuts stubs), so the suspects are a corrupted command from the data cache or a GPU bug.
+This watches GPUSTAT bit 26: when it stays 0 for 2^25 clk1x clocks (~1 s) it latches the GPU and DMA state once and keeps
+it (sticky until reset). Before that the rows show the live values.
+The catcher arms only after 64 game frames: the GPU is not ready for over 1 s during boot, and the unarmed v1-v3 latched
+that boot state (freezes #3 and #4 of 2026-11-16/17 showed GPUSTAT with the display disabled and no command dispatched).
+v4 (2026-11-17) caught a real freeze with this trigger and did not fire in normal attract.
+Rows shown on the diagnostic screen (PK_DBG2 bits):
+  1 [31:0]    = {TURBO_MEM, TURBO_COMP, TURBO_CACHE, frozen, 12'b0, game frames (vsync-loop exits, free-running) [15:0]}
+  5 [255:224] = GPUSTAT (bit 26 ready for a command, 28 ready for DMA words)
+  7 [223:192] = gpu.vhd dbg_procstate: [31] proc_idle, [30] proc_requestFifo, [29] pipeline_busy, [28] fifoIn_Empty,
+                [27] fifoIn_Valid, [26:24] vramState, [23:17] requestFifo of vramFill, cpu2vram, vram2vram, vram2cpu, line,
+                rect, poly, [16:9] the command being executed, [8:4] gpu_poly state, [3] fifoIn overflow (sticky)
+  6 [191:160] = DMA channel 2 CHCR (live register the game polls at 0x1F8010A8)
+  8 [159:128] = {DMA state [2:0], DMA channel [2:0], 2'b0, ch2 MADR [23:0]}
+  9 [127:96]  = dma.vhd corrupt linked-list header source: {seen, 7'b0, D_MADR it was read from [23:0]}
+Usage: t3_freezeprobe in S11_PROBES after pocket_emu.apply; Tekken 3 only (vsync-loop exit PC as s11_stallprobe's).
+"""
+import re, sys
+from pathlib import Path
+
+top = Path(sys.argv[1]) / "rtl/psx_top.vhd"
+t = top.read_text()
+m = re.search(r"   s11_boot_dbg <= \(.*?;\n(?=   dbg_reached_game <= s11_reached_game;)", t, flags=re.S)
+assert m, "s11_boot_dbg assignment not found (s11_bootbits.apply must be applied)"
+pc = 'unsigned(zn_dbg_mipspc)'
+t = t[:m.start()] + f"""   -- t3_freezeprobe.apply: latch the GPU and DMA state once GPUSTAT bit 26 (ready for a command) stays 0 for ~1 s
+   t3_freezeprobe : process(clk1x)
+      variable busy_cnt : unsigned(25 downto 0) := (others => '0');
+      variable frozen : std_logic := '0';
+      variable armed : boolean := false;   -- set after 64 game frames (boot is excluded)
+      variable at_exit, at_exit_d : boolean := false;
+      variable gf : unsigned(15 downto 0) := (others => '0');
+      variable r_stat, r_proc, r_chcr, r_dma, r_corr : std_logic_vector(31 downto 0) := (others => '0');
+   begin
+      if rising_edge(clk1x) then
+         at_exit := {pc} = x"801BBC78";
+         if at_exit and not at_exit_d then gf := gf + 1; end if;
+         at_exit_d := at_exit;
+         if gf(6) = '1' then armed := true; end if;
+         if gpustat_sig(26) = '1' or not armed then
+            busy_cnt := (others => '0');
+         elsif busy_cnt(25) = '0' then
+            busy_cnt := busy_cnt + 1;
+         end if;
+         if frozen = '0' then
+            r_stat := gpustat_sig;
+            r_proc := dbg_procstate_sig;
+            r_chcr := dma2_chcr2;
+            r_dma  := dma2_state & dma2_chan & "00" & dma2_madr;
+            r_corr := dma2_corrupt_src;
+            if busy_cnt(25) = '1' then frozen := '1'; end if;
+         end if;
+         s11_boot_dbg <= x"00000000" &
+                         r_stat &                                                             -- row 5
+                         r_proc &                                                             -- row 7
+                         r_chcr &                                                             -- row 6
+                         r_dma &                                                              -- row 8
+                         r_corr &                                                             -- row 9
+                         x"0000000000000000" &
+                         TURBO_MEM & TURBO_COMP & TURBO_CACHE & frozen & "000000000000" & std_logic_vector(gf);   -- row 1
+      end if;
+   end process;
+""" + t[m.end():]
+top.write_text(t)
+print("t3_freezeprobe applied")

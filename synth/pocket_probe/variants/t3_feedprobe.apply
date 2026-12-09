@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Is a slow Tekken 3 display list the GPU drawing, or the GPU waiting for DMA words? (after t3_overlapprobe.apply and
+t3_gp1cancel.apply; replaces t3_cancelprobe)
+Simulation (tests/gpu/run_gpuframe.sh, 2026-11-22): the heaviest attract frame (MAME frame 7818) takes the core's GPU
+12.6 ms with the words always there; a per-node DMA restart only adds time once it costs more than ~64 clk1x. The Pocket
+measured lists of 13.6 ms typical and 17.6 ms longest, so on the Pocket something costs more: this tells which.
+The GPU is "starved" in a clk1x cycle when it is idle (no command in progress, pixel pipeline empty) with its input FIFO
+empty while DMA channel 2 is busy (CHCR bit 24). A node start is a rising edge of DMA_GPU_waiting (channel 2 active).
+Rows (from t3_overlapprobe, changed):
+  1 [31:0]    = {TURBO x3, 13'b0, game frames [15:0]} (unchanged)
+  5 [255:224] = starved clk1x cycles in the longest DMA2 busy stretch
+  7 [223:192] = length of the last DMA2 busy stretch, clk1x (a typical list; t3fast1s44 showed DMA_GPU_waiting stays high
+                for a whole list, so node starts counted 1)
+  6 [191:160] = longest DMA2 busy stretch, clk1x (unchanged; one frame = 564,480)
+  8 [159:128] = all DMA2 busy clk1x cycles since power-on / 16
+  9 [127:96]  = all starved clk1x cycles since power-on / 16
+Usage: S11_PROBES=...,t3_overlapprobe,t3_gp1cancel,t3_feedprobe,...; Tekken 3 only.
+"""
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]) / "rtl"
+
+
+def sub1(t, old, new):
+    assert t.count(old) == 1, "not found once: " + old[:70]
+    return t.replace(old, new)
+
+
+# gpu.vhd: export "idle, input FIFO empty"
+f = root / "gpu.vhd"
+t = f.read_text()
+t = sub1(t, "      t3_cancels           : out unsigned(15 downto 0) := (others => '0');   -- t3_gp1cancel.apply\n",
+         "      t3_cancels           : out unsigned(15 downto 0) := (others => '0');   -- t3_gp1cancel.apply\n"
+         "      t3_starve            : out std_logic := '0';   -- t3_feedprobe.apply: idle with the input FIFO empty\n")
+t = sub1(t, "   t3_cancels              <= cancel_count;\n",
+         "   t3_cancels              <= cancel_count;\n"
+         "   t3_starve               <= proc_idle and fifoIn_Empty and not pipeline_busy;   -- t3_feedprobe.apply\n")
+f.write_text(t)
+
+f = root / "psx_top.vhd"
+t = f.read_text()
+t = sub1(t, "      t3_cancels           => t3_cancels,\n",
+         "      t3_cancels           => t3_cancels,\n      t3_starve            => t3_starve,\n")
+t = sub1(t, "   signal t3_cancels             : unsigned(15 downto 0);   -- t3_gp1cancel.apply\n",
+         "   signal t3_cancels             : unsigned(15 downto 0);   -- t3_gp1cancel.apply\n"
+         "   signal t3_starve              : std_logic;               -- t3_feedprobe.apply\n")
+t = sub1(t, "      variable busy_d : std_logic := '0';\n",
+         "      variable busy_d : std_logic := '0';\n"
+         "      variable st_cur, st_long, nd_cur, nd_long : unsigned(31 downto 0) := (others => '0');\n"
+         "      variable tot_busy, tot_starve : unsigned(35 downto 0) := (others => '0');\n"
+         "      variable starve_s, waiting_d : std_logic := '0';\n")
+t = sub1(t, "         if dma2_chcr2(24) = '1' then\n            if cur /= x\"FFFFFFFF\" then cur := cur + 1; end if;\n",
+         """         if dma2_chcr2(24) = '1' then
+            if cur /= x"FFFFFFFF" then cur := cur + 1; end if;
+            if tot_busy /= x"FFFFFFFFF" then tot_busy := tot_busy + 1; end if;
+            if starve_s = '1' then
+               if st_cur /= x"FFFFFFFF" then st_cur := st_cur + 1; end if;
+               if tot_starve /= x"FFFFFFFFF" then tot_starve := tot_starve + 1; end if;
+            end if;
+            if DMA_GPU_waiting = '1' and waiting_d = '0' and nd_cur /= x"FFFFFFFF" then nd_cur := nd_cur + 1; end if;
+""")
+t = sub1(t, "            if cur > longest then longest := cur; end if;\n",
+         "            if cur > longest then longest := cur; st_long := st_cur; nd_long := nd_cur; end if;\n"
+         "            st_cur := (others => '0'); nd_cur := (others => '0');\n")
+t = sub1(t, "         busy_d := dma2_chcr2(24);\n",
+         "         busy_d := dma2_chcr2(24);\n"
+         "         starve_s := t3_starve;   -- clk2x signal, registered once here\n"
+         "         waiting_d := DMA_GPU_waiting;\n")
+t = sub1(t, "std_logic_vector(busy_reads) &                                       -- row 5",
+         "std_logic_vector(st_long) &                                          -- row 5: starved, longest stretch")
+t = sub1(t, "std_logic_vector(all_reads) &                                        -- row 7",
+         "std_logic_vector(last) &                                             -- row 7: last stretch")
+t = sub1(t, "std_logic_vector(long_n) &                                           -- row 8",
+         "std_logic_vector(tot_busy(35 downto 4)) &                            -- row 8: all DMA2 busy / 16")
+t = sub1(t, "std_logic_vector(last) &                                             -- row 9",
+         "std_logic_vector(tot_starve(35 downto 4)) &                          -- row 9: all starved / 16")
+f.write_text(t)
+print("t3_feedprobe applied")

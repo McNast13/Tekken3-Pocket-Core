@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Show the CPU's first fault on the diagnostic screen (after t3_overlapprobe.apply). Written 2026-11-18 when the
+t3_drawsync build stopped on the BIOS "System Error" screen at boot: that screen follows a CPU exception, and cpu.vhd
+already latches the first one that is not an interrupt or syscall (dbg_exc_*).
+Rows (from t3_overlapprobe, changed):
+  1 [31:0]    = {TURBO x3, fault ExcCode [3:0] (4/5 address error, 6 bus/PC, 7 data bus error, A reserved instr, ...),
+                 9'b0, game frames [15:0]}
+  5 [255:224] = busy CHCR2 reads (unchanged)
+  6 [191:160] = PC of the first fault (EPC)
+  7 [223:192] = load/store address at the first fault
+  8 [159:128] = list DMAs longer than one frame (unchanged)
+  9 [127:96]  = ra at the first fault (may be stale, see cpu.vhd)
+Usage: S11_PROBES=...,t3_overlapprobe,t3_faultrows,...; Tekken 3 only.
+"""
+import sys
+from pathlib import Path
+
+top = Path(sys.argv[1]) / "rtl/psx_top.vhd"
+t = top.read_text()
+for old, new in (
+    ("std_logic_vector(all_reads) &                                        -- row 7",
+     "std_logic_vector(cpu_dbg_fault_addr) &                               -- row 7: fault address"),
+    ("std_logic_vector(longest) &                                          -- row 6",
+     "std_logic_vector(cpu_dbg_exc_epc) &                                  -- row 6: fault PC"),
+    ("std_logic_vector(last) &                                             -- row 9",
+     "std_logic_vector(cpu_dbg_fault_ra) &                                 -- row 9: fault ra"),
+    ('TURBO_MEM & TURBO_COMP & TURBO_CACHE & "0000000000000" & std_logic_vector(gf);   -- row 1',
+     'TURBO_MEM & TURBO_COMP & TURBO_CACHE & std_logic_vector(cpu_dbg_exc_code) & "000000000" & std_logic_vector(gf);   -- row 1'),
+):
+    assert t.count(old) == 1, "not found: " + old
+    t = t.replace(old, new)
+top.write_text(t)
+print("t3_faultrows applied")

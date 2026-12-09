@@ -35,7 +35,22 @@ end entity;
 
 architecture arch of mdec is
 begin
-   bus_dataRead    <= x"80000000";
+   -- The memory mux ORs every device's read data together, so bus_dataRead must be 0 except in the clock after a read of the
+   -- MDEC itself (as the real mdec.vhd). A constant x"80000000" here set bit 31 of every I/O read (GPU status, DMA, timers,
+   -- inputs): Tekken 3 then failed to boot on the Pocket (t3stall3, t3nomdec1, 2026-12-06).
+   process (clk1x)
+   begin
+      if rising_edge(clk1x) then
+         bus_dataRead <= (others => '0');
+         if (bus_read = '1') then
+            if (bus_addr(3 downto 2) = "01") then
+               bus_dataRead <= x"80040000";   -- status after reset: output FIFO empty, block 4
+            else
+               bus_dataRead <= x"FFFFFFFF";   -- as the real MDEC with an empty output FIFO
+            end if;
+         end if;
+      end if;
+   end process;
    dmaWriteRequest <= '1';   -- always ready for input (dropped)
    dmaReadRequest  <= '1';   -- always has output (zeros)
    dma_readdata    <= (others => '0');

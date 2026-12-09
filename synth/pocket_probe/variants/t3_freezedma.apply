@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Freeze catcher v6: the DMA side of the freeze (apply after t3_freezeprobe.apply and t3_freezegpu.apply; NOT with
+t3_freezech3, whose row-9 bits this replaces).
+Freeze #5 (2026-11-17, v4): the GPU had dispatched a semi-transparent raw-texture quad (0x2F808080), read its first vertex
+and then sat in gpu_poly REQUESTPOS with fifoIn empty, so the rest of the quad never reached it. In MAME every GP0 word
+comes through DMA channel 2 linked lists and no list node ever ends inside a command (100M nodes, 30 min of attract).
+This latches, at the freeze, what channel 2 was doing and how much of the last list node reached the GPU.
+Rows (the trigger and rows 1, 4, 5, 7 as in v4; row 1 bits [27:25] are new):
+  1 [31:0]    = {TURBO_MEM, TURBO_COMP, TURBO_CACHE, frozen, CHCR2 bit 24 (busy), dmaOn, DMA_GPU_waiting, 0,
+                 previous GPU command byte [23:16], game frames [15:0]}
+  6 [191:160] = last NON-EMPTY channel-2 list node header read from RAM: [31:24] word count, [23:0] next node address
+                (empty ordering-table nodes and the terminator are skipped: they would hide the node that held the command)
+  8 [159:128] = {CHCR2 sync mode [10:9], DMA state [2:0], active channel [2:0], RAM address that header came from [23:0]}
+  9 [127:96]  = {all-1s (0xFFFFFFFF) words DMA'd to the GPU (saturating), words the current GPU command has read after
+                 its command word (saturating), words of the last node DMA'd to the GPU (saturating), 8'b0}
+DMA state: 0 OFF, 1 STARTING, 2 READHEADER, 3 SLOWDOWN, 4 WORKING, 5 STOPPING, 6 other (PAUSING ...).
+A complete 0x2C-0x2F quad is the command word plus 8 words (4 x {vertex, texture coordinate}).
+Usage: S11_PROBES=...,t3_freezeprobe,t3_freezegpu,t3_freezedma,... (Tekken 3 only).
+"""
+import sys
+from pathlib import Path
+
+rtl = Path(sys.argv[1]) / "rtl"
+
+
+def sub(t, old, new):
+    assert t.count(old) == 1, old
+    return t.replace(old, new)
+
+
+# 1. gpu.vhd: words the current command has read after its command word
+f = rtl / "gpu.vhd"
+t = f.read_text()
+t = sub(t, "      dbg_t3blocks               : out std_logic_vector(15 downto 0) := (others => '0');\n",
+        "      dbg_t3blocks               : out std_logic_vector(15 downto 0) := (others => '0');\n"
+        "      dbg_t3used                 : out std_logic_vector(7 downto 0) := (others => '0');   -- t3_freezedma.apply\n")
+t = sub(t, "   signal t3_want_param : std_logic := '0';\n",
+        "   signal t3_want_param : std_logic := '0';\n"
+        "   signal t3_used : unsigned(7 downto 0) := (others => '0');   -- t3_freezedma.apply\n")
+t = sub(t, "            if (fifoIn_Valid = '1' and proc_idle = '0' and t3_want_param = '1') then   -- t3_freezegpu.apply\n",
+        "            if (fifoIn_Valid = '1' and proc_idle = '0' and t3_used /= x\"FF\") then   -- t3_freezedma.apply\n"
+        "               t3_used <= t3_used + 1;\n"
+        "            end if;\n"
+        "            if (fifoIn_Valid = '1' and proc_idle = '0' and t3_want_param = '1') then   -- t3_freezegpu.apply\n")
+t = sub(t, "                  t3_cmd              <= fifoIn_Dout;\n",
+        "                  t3_cmd              <= fifoIn_Dout;\n"
+        "                  t3_used             <= (others => '0');   -- t3_freezedma.apply\n")
+i = t.rindex("end architecture;")
+t = t[:i] + "   dbg_t3used <= std_logic_vector(t3_used);   -- t3_freezedma.apply\n" + t[i:]
+f.write_text(t)
+
+# 2. dma.vhd: last channel-2 node header, where it came from, and how many of its words went to the GPU
+f = rtl / "dma.vhd"
+t = f.read_text()
+t = sub(t, "      dbg_corrupt_src      : out std_logic_vector(31 downto 0) := (others => '0')\n",
+        "      dbg_corrupt_src      : out std_logic_vector(31 downto 0) := (others => '0');\n"
+        "      dbg_t3hdr            : out std_logic_vector(31 downto 0) := (others => '0');   -- t3_freezedma.apply\n"
+        "      dbg_t3hdrsrc         : out std_logic_vector(23 downto 0) := (others => '0');\n"
+        "      dbg_t3sent           : out std_logic_vector(7 downto 0) := (others => '0');\n"
+        "      dbg_t3ff             : out std_logic_vector(7 downto 0) := (others => '0')\n")
+t = sub(t, "   signal dbg_corrupt_seen_r  : std_logic := '0';\n",
+        "   signal dbg_corrupt_seen_r  : std_logic := '0';\n"
+        "   signal t3_hdr              : std_logic_vector(31 downto 0) := (others => '0');   -- t3_freezedma.apply\n"
+        "   signal t3_hdrsrc           : std_logic_vector(23 downto 0) := (others => '0');\n"
+        "   signal t3_sent             : unsigned(7 downto 0) := (others => '0');\n")
+t = sub(t, "                     nextAddr  <= dma_data(23 downto 0);\n",
+        "                     if (activeChannel = 2 and dma_data(31 downto 24) /= x\"00\") then   -- t3_freezedma.apply: nodes with words only\n"
+        "                        t3_hdr    <= dma_data;\n"
+        "                        t3_hdrsrc <= std_logic_vector(dmaSettings.D_MADR(23 downto 0));\n"
+        "                        t3_sent   <= (others => '0');\n"
+        "                     end if;\n"
+        "                     nextAddr  <= dma_data(23 downto 0);\n")
+t = sub(t, "                              DMA_GPU_writeEna  <= '1';\n                              DMA_GPU_write     <= dma_data;\n",
+        "                              DMA_GPU_writeEna  <= '1';\n                              DMA_GPU_write     <= dma_data;\n"
+        "                              if (t3_sent /= x\"FF\") then t3_sent <= t3_sent + 1; end if;   -- t3_freezedma.apply\n")
+i = t.rindex("end architecture;")
+t = t[:i] + ("   dbg_t3hdr    <= t3_hdr;   -- t3_freezedma.apply\n"
+             "   dbg_t3hdrsrc <= t3_hdrsrc;\n"
+             "   dbg_t3sent   <= std_logic_vector(t3_sent);\n"
+             "   dbg_t3ff     <= dbg_texword(31 downto 24);   -- all-1s words DMA'd to the GPU (saturating)\n") + t[i:]
+f.write_text(t)
+
+# 3. psx_top.vhd: wiring and the freeze probe's rows
+f = rtl / "psx_top.vhd"
+t = f.read_text()
+assert "t3_freezeprobe : process" in t and "t3_gcmd" in t, "t3_freezeprobe and t3_freezegpu must be applied first"
+t = sub(t, "   signal t3_gblocks                      : std_logic_vector(15 downto 0);\n",
+        "   signal t3_gblocks                      : std_logic_vector(15 downto 0);\n"
+        "   signal t3_gused, t3_dsent, t3_dff      : std_logic_vector(7 downto 0);   -- t3_freezedma.apply\n"
+        "   signal t3_dhdr                         : std_logic_vector(31 downto 0);\n"
+        "   signal t3_dhdrsrc                      : std_logic_vector(23 downto 0);\n")
+t = sub(t, "      dbg_t3blocks                   => t3_gblocks,\n",
+        "      dbg_t3blocks                   => t3_gblocks,\n"
+        "      dbg_t3used                     => t3_gused,   -- t3_freezedma.apply\n")
+t = sub(t, "      dbg_corrupt_src      => dma2_corrupt_src\n",
+        "      dbg_corrupt_src      => dma2_corrupt_src,\n"
+        "      dbg_t3hdr            => t3_dhdr,   -- t3_freezedma.apply\n"
+        "      dbg_t3hdrsrc         => t3_dhdrsrc,\n"
+        "      dbg_t3sent           => t3_dsent,\n"
+        "      dbg_t3ff             => t3_dff\n")
+t = sub(t, "      variable r_prev : std_logic_vector(7 downto 0) := (others => '0');   -- t3_freezegpu.apply\n",
+        "      variable r_prev : std_logic_vector(7 downto 0) := (others => '0');   -- t3_freezegpu.apply\n"
+        "      variable r_dmaf : std_logic_vector(2 downto 0) := (others => '0');   -- t3_freezedma.apply\n")
+t = sub(t, "            r_chcr := t3_gcmd;     -- t3_freezegpu.apply: row 6 = last command word\n"
+           "            r_dma  := t3_gparam;   -- row 8 = first word read after it\n"
+           "            r_corr := x\"00\" & t3_gblocks & x\"00\";   -- row 9 [119:104] = block states\n",
+        "            r_chcr := t3_dhdr;     -- t3_freezedma.apply: row 6 = last channel-2 node header\n"
+        "            r_dma  := dma2_chcr2(10 downto 9) & dma2_state & dma2_chan & t3_dhdrsrc;   -- row 8\n"
+        "            r_corr := t3_dff & t3_gused & t3_dsent & x\"00\";   -- row 9\n"
+        "            r_dmaf := dma2_chcr2(24) & dmaOn & DMA_GPU_waiting;\n")
+t = sub(t, "TURBO_MEM & TURBO_COMP & TURBO_CACHE & frozen & \"0000\" & r_prev & std_logic_vector(gf);",
+        "TURBO_MEM & TURBO_COMP & TURBO_CACHE & frozen & r_dmaf & '0' & r_prev & std_logic_vector(gf);")
+f.write_text(t)
+print("t3_freezedma applied")

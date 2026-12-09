@@ -7,8 +7,9 @@
 -- (fixed seed) so the fighters move. SNAP=1 saves a snapshot at TSTART (needs -snapshot_directory).
 -- VS=1: 2-player game so the opponent is fixed: a second coin, P2 Start at 2600, P2 moves Left P2L times (P2 starts on Jin;
 -- 9 = Xiaoyu) and picks with Button 1; P2 then stands still. SNAPEVERY=n saves a snapshot every n frames from 2400.
+-- No TRACE: GPU statistics only (much faster; for screening fights and stages).
 -- GPUSTATS=file: during the trace, one line per GPU display list sent by DMA (one per game frame) and per MAME frame end:
---   "L mameframe words tris quads textured gouraud rects lines area" / "F mameframe"; commands are parsed by their length.
+--   "L mameframe words tris quads textured gouraud rects lines area semi_area" / "F mameframe"; commands are parsed by their length.
 local trace = os.getenv("TRACE")
 local p1r = tonumber(os.getenv("P1R") or "0")
 local t0 = tonumber(os.getenv("TSTART") or "3300")
@@ -34,13 +35,25 @@ at(t + 20, "b1", 1); at(t + 26, "b1", 0)
 local mash0 = t + 60
 local rng = 12345
 local names = {"left", "right", "up", "down", "b1", "b2", "b3", "b4"}
+-- MOVES="keys:frames,..." replaces the random P1 inputs with a looped script; keys are names joined by "+"
+-- (left right up down b1..b4; MAME Buttons 1-4 = Tekken 3's LP RP LK RK; "_" = nothing held), e.g. "b3:3,_:3,b4:3,_:3".
+local moves, mi, mnext = nil, 1, 0
+if os.getenv("MOVES") then
+  moves = {}
+  for tok in os.getenv("MOVES"):gmatch("[^,]+") do
+    local k, n = tok:match("^([^:]+):(%d+)$")
+    local st = {keys = {}, len = tonumber(n)}
+    if k ~= "_" then for key in k:gmatch("[^+]+") do table.insert(st.keys, key) end end
+    table.insert(moves, st)
+  end
+end
 local gpustats = os.getenv("GPUSTATS")
 local gfh, sp = nil, nil
 local function sx(v) v = v & 0x7ff; if v >= 0x400 then v = v - 0x800 end; return v end
 local function tri_area(x0, y0, x1, y1, x2, y2) return math.abs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)) / 2 end
 local function parse_list(addr)
   -- walk the DMA linked list, parse GP0 commands across node boundaries; area = pixels covered (before clipping)
-  local st = {words = 0, tris = 0, quads = 0, tex = 0, gour = 0, rects = 0, lines = 0, area = 0}
+  local st = {words = 0, tris = 0, quads = 0, tex = 0, gour = 0, rects = 0, lines = 0, area = 0, semi = 0}
   local cmd, need, n = nil, 0, 0
   local function finish(c)
     local op = c[1] >> 24
@@ -56,6 +69,7 @@ local function parse_list(addr)
       local a = tri_area(xs[1], ys[1], xs[2], ys[2], xs[3], ys[3])
       if v == 4 then a = a + tri_area(xs[2], ys[2], xs[3], ys[3], xs[4], ys[4]) end
       st.area = st.area + a
+      if (op & 2) ~= 0 then st.semi = st.semi + a end
     elseif op >= 0x60 and op <= 0x7f then
       local sz = (op >> 3) & 3
       if sz == 0 then local w = c[#c]; st.area = st.area + (w & 0x3ff) * ((w >> 16) & 0x1ff)
@@ -122,13 +136,20 @@ emu.register_frame_done(function()
       gtap = sp:install_write_tap(0x1f8010a8, 0x1f8010ab, "dma2", function(o, v, m)
         if not tracing or (v & 0x01000000) == 0 or (v & 1) == 0 or ((v >> 9) & 3) ~= 2 then return end
         local s = parse_list(sp:read_u32(0x1f8010a0) & 0xffffff)
-        gfh:write(string.format("L %d %d %d %d %d %d %d %d %d\n", f, s.words, s.tris, s.quads, s.tex, s.gour, s.rects, s.lines, math.floor(s.area)))
+        gfh:write(string.format("L %d %d %d %d %d %d %d %d %d %d\n", f, s.words, s.tris, s.quads, s.tex, s.gour, s.rects, s.lines, math.floor(s.area), math.floor(s.semi)))
       end)
     end
   end
   if gfh and tracing then gfh:write(string.format("F %d\n", f)) end
   if seq[f] then for _, e in ipairs(seq[f]) do fl[e[1]]:set_value(e[2]) end end
-  if f >= mash0 and f % 8 == 0 then
+  if moves and f >= mash0 then
+    if f >= mnext then
+      for _, n in ipairs(names) do fl[n]:set_value(0) end
+      local st = moves[mi]
+      for _, n in ipairs(st.keys) do fl[n]:set_value(1) end
+      mnext = f + st.len; mi = mi % #moves + 1
+    end
+  elseif f >= mash0 and f % 8 == 0 then
     for _, n in ipairs(names) do fl[n]:set_value(0) end
     rng = (rng * 1103515245 + 12345) % 2147483648
     fl[names[(rng >> 8) % 8 + 1]]:set_value(1)
@@ -137,8 +158,8 @@ emu.register_frame_done(function()
   if snapevery > 0 and f >= 2400 and f % snapevery == 0 then manager.machine.video:snapshot() end
   if f == t0 then
     if snap then manager.machine.video:snapshot() end
-    d:command("trace " .. trace .. ",maincpu,noloop"); d:command("go")
+    if trace then d:command("trace " .. trace .. ",maincpu,noloop"); d:command("go") end
     tracing = true
   end
-  if f == t0 + tn then d:command("trace off"); if gfh then gfh:close() end; manager.machine:exit() end
+  if f == t0 + tn then if trace then d:command("trace off") end; if gfh then gfh:close() end; manager.machine:exit() end
 end)
