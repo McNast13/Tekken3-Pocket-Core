@@ -1,0 +1,63 @@
+<misterromdescription>
+	<name>Tekken 3 (World, TET2-VER.E1)</name>
+	<setname>tekken3</setname>
+	<year>1996</year>
+	<manufacturer>Namco</manufacturer>
+	<category>Fighting</category>
+	<rbf>McNast13.Tekken3</rbf>
+
+	<!-- Analogue Pocket core McNast13.Tekken3. One <rom> block per data slot of the instance JSON of the same name:  -->
+	<!-- index = the slot's "id"; the block builds the file that slot names (under Assets/tekken3/common/), and md5   -->
+	<!-- is that slot's md5. Same bytes as tools/make_t3_roms.py. Needs a builder that writes every index; a plain     -->
+	<!-- mra-tools-c run builds only index 0 and this file has none.                                                  -->
+
+	<!-- slot 1: tekken3/rom_0.bin - main program, 4 MB (ROM_LOAD16_BYTE pair) -->
+	<rom index="1" zip="tekken3.zip" md5="fbe87aaa55d99ab2f72c5214b4c1a96f">
+		<interleave output="16">
+			<part name="tet2vere1.2e" crc="7ded5461" map="01"/>
+			<part name="tet2vere1.2j" crc="25c96e1e" map="10"/>
+		</interleave>
+	</rom>
+
+	<!-- slot 2: tekken3/rom_1.bin - core config, 4 bytes (platform byte 0x14) -->
+	<rom index="2" md5="215fa2e6bb04a359d519a0ae11cd922e">
+		<part>14 00 00 00</part>
+	</rom>
+
+	<!-- slot 4: tekken3/rom_3.bin - banked ROM, first 16 MB -->
+	<rom index="4" zip="tekken3.zip" md5="962fcb6622aa7e86003c722c8d613874">
+		<interleave output="16">
+			<part name="tet1rom0l.6" crc="2886bb32" map="01"/>
+			<part name="tet1rom0u.9" crc="c5705b92" map="10"/>
+		</interleave>
+		<interleave output="16">
+			<part name="tet1rom1l.7" crc="0397d283" map="01"/>
+			<part name="tet1rom1u.10" crc="502ba5cd" map="10"/>
+		</interleave>
+	</rom>
+
+	<!-- slot 5: tekken3/rom_3b.bin - banked ROM, next 12 MB -->
+	<rom index="5" zip="tekken3.zip" md5="c9baa74c3bda54f69311c02c82ea40db">
+		<interleave output="16">
+			<part name="tet1rom2l.8" crc="e03b1c24" map="01"/>
+			<part name="tet1rom2u.11" crc="75eb2ab3" map="10"/>
+		</interleave>
+		<interleave output="16">
+			<part name="tet1fl3l.12" crc="45513073" map="01"/>
+			<part name="tet1fl3u.13" crc="1917d993" map="10"/>
+		</interleave>
+	</rom>
+
+	<!-- slot 6: tekken3/rom_6.bin - H8 sound program: first 256 KB of tet1vere.11s, bytes swapped in pairs -->
+	<rom index="6" zip="tekken3.zip" md5="47fdcdc321a428680a249528c3f0fd15">
+		<interleave output="16">
+			<part name="tet1vere.11s" crc="c92b98d1" length="0x40000" map="12"/>
+		</interleave>
+	</rom>
+
+	<!-- slot 7: tekken3/rom_7.bin - C352 wave ROM, 8 MB -->
+	<rom index="7" zip="tekken3.zip" md5="d7c7580dbb9a4fe3dce4e5861b7e1975">
+		<part name="tet1wave0.5" crc="77ba7975"/>
+		<part name="tet1wave1.4" crc="ffeba79f"/>
+	</rom>
+</misterromdescription>

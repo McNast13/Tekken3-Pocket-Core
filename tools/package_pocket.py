@@ -67,7 +67,9 @@ def main():
     # the game's required files; the md5s are those of the images make_t3_roms.py builds from MAME's tekken3.zip)
     games = a.out / "Assets/tekken3/McNast13.Tekken3"
     games.mkdir(parents=True, exist_ok=True)
-    for f in (ROOT / "pocket/dist/Assets/tekken3/McNast13.Tekken3").glob("*.json"):
+    # each instance JSON's MRA of the same name (one <rom index=N> per data slot id) for ROM builders such as pupdate's
+    for f in sorted((ROOT / "pocket/dist/Assets/tekken3/McNast13.Tekken3").glob("*.json")) + \
+             sorted((ROOT / "pocket/dist/Assets/tekken3/McNast13.Tekken3").glob("*.mra")):
         shutil.copy(f, games / f.name)
 
     # where the user's files go, as in the Dragon 32 core's release (a README beside the files it asks for), and the licence
